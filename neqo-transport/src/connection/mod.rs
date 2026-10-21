@@ -823,8 +823,9 @@ impl Connection {
         self.conn_params.get_versions_mut().set_initial(version);
         self.tps.borrow_mut().set_version(version);
         self.tps.borrow_mut().set_remote_0rtt(Some(tp));
-        if !fields.new_token().is_empty() {
-            self.address_validation = AddressValidationInfo::NewToken(fields.new_token().to_vec());
+        let init_token = fields.new_token();
+        if !init_token.is_empty() && init_token.len() <= packet::MAX_INITIAL_TOKEN_LEN {
+            self.address_validation = AddressValidationInfo::NewToken(init_token.to_vec());
         }
         self.paths
             .primary()
