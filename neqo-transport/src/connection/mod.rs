@@ -124,7 +124,7 @@ impl TryFrom<OutputBatch> for Output {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum OutputBatch {
     /// Connection requires no action.
     None,
@@ -325,6 +325,7 @@ pub struct Connection {
     events: ConnectionEvents,
     new_token: NewTokenState,
     stats: StatsCell,
+    recycled_buffer: datagram::RecycledBuffer,
     qlog: Qlog,
     /// A session ticket was received without `NEW_TOKEN`,
     /// this is when that turns into an event without `NEW_TOKEN`.
@@ -469,6 +470,7 @@ impl Connection {
             events,
             new_token: NewTokenState::new(role),
             stats,
+            recycled_buffer: datagram::RecycledBuffer::default(),
             qlog: Qlog::disabled(),
             release_resumption_token_timer: None,
             conn_params,
@@ -808,7 +810,7 @@ impl Connection {
         trace!("[{self}]   Initial token {}", Hex::new(init_token));
 
         let tok = dec.decode_remainder();
-        trace!("[{self}]   TLS token {}", Hex::new(tok));
+        trace!("[{self}]   TLS token [{}]", tok.len());
 
         match self.crypto.tls_mut() {
             Agent::Client(c) => {
@@ -1124,12 +1126,11 @@ impl Connection {
             self.create_resumption_token(now);
         }
 
-        if !self
+        let failed_over = self
             .paths
-            .process_timeout(now, pto, &mut self.stats.borrow_mut())
-        {
-            info!("[{self}] last available path failed");
-            self.absorb_error::<Error>(now, Err(Error::NoAvailablePath));
+            .process_timeout(now, pto, &mut self.stats.borrow_mut());
+        if self.absorb_error(now, failed_over) == Some(true) {
+            self.loss_recovery.migrate(); // RFC 9000 §9.4
         }
     }
 
@@ -1253,6 +1254,10 @@ impl Connection {
         self.process_multiple_output(now, NonZeroUsize::MIN)
             .try_into()
             .expect("max_datagrams is 1")
+    }
+
+    pub(crate) fn set_recycled_buffer(&mut self, recycled: datagram::RecycledBuffer) {
+        self.recycled_buffer = recycled;
     }
 
     /// Get output packets, as a result of receiving packets, or actions taken
@@ -1566,6 +1571,15 @@ impl Connection {
             return Ok(PreprocessResult::Next);
         }
 
+        // RFC 9000, Section 9: a client MUST discard packets from an unknown server address.
+        if self.role == Role::Client && !self.paths.is_known_remote(path.borrow().remote_address())
+        {
+            self.stats
+                .borrow_mut()
+                .pkt_dropped("Packet from unknown server address");
+            return Ok(PreprocessResult::Next);
+        }
+
         match (packet.packet_type(), &self.state, &self.role) {
             // RFC 9000, Section 17.2.2: a server MUST set the Token Length field of an
             // Initial to 0, and a client that receives an Initial with a non-zero Token
@@ -1847,12 +1861,13 @@ impl Connection {
             trace!("[{self}] Received unverified packet {packet:?}");
 
             let packet_len = packet.len();
-            match packet.decrypt(self.crypto.states_mut(), now + pto) {
+            let decrypted = packet.decrypt(self.crypto.states_mut(), now + pto);
+            match &decrypted {
                 Ok(payload) => {
                     // OK, we have a valid packet.
                     let pn = payload.pn();
                     self.log_packet(
-                        packet::MetaData::new_in(path, tos, packet_len, &payload, self.version),
+                        packet::MetaData::new_in(path, tos, packet_len, payload, self.version),
                         now,
                     );
 
@@ -1872,15 +1887,15 @@ impl Connection {
                             debug!("Duplicate packet {space}-{pn}");
                             self.stats.borrow_mut().dups_rx += 1;
                         } else {
-                            match self.process_packet(path, tos, &payload, now) {
+                            match self.process_packet(path, tos, payload, now) {
                                 Ok(migrate) => {
                                     self.idle_timeout.on_packet_received(now);
                                     self.postprocess_packet(
-                                        path, tos, remote, &payload, migrate, now,
+                                        path, tos, remote, payload, migrate, now,
                                     );
                                 }
                                 Err(e) => {
-                                    self.ensure_error_path(path, &payload, now);
+                                    self.ensure_error_path(path, payload, now);
                                     return Err(e);
                                 }
                             }
@@ -1907,7 +1922,7 @@ impl Connection {
                         // authenticated but broke the protocol (e.g. reserved
                         // bits set), which closes the connection.
                         Error::KeysExhausted | Error::ProtocolViolation => {
-                            return Err(e.error);
+                            return Err(e.error.clone());
                         }
                         Error::KeysDiscarded(epoch) => self.handle_keys_discarded(epoch),
                         _ => (),
@@ -1917,8 +1932,8 @@ impl Connection {
                     // the rest of the datagram on the floor, but don't generate an error.
                     self.check_stateless_reset(path, e.data, dcid.is_none(), now)?;
                     self.stats.borrow_mut().pkt_dropped("Decryption failure");
-                    qlog::packet_dropped(&mut self.qlog, &e, now);
-                    dcid = Some(e.dcid);
+                    qlog::packet_dropped(&mut self.qlog, e, now);
+                    dcid = Some(e.dcid.clone());
                 }
             }
             slc = remainder;
@@ -2423,8 +2438,14 @@ impl Connection {
             frame_stats.handshake_done += 1;
         }
 
-        self.streams
-            .write_frames(TransmissionPriority::Critical, builder, tokens, frame_stats);
+        let active = self.streams.send_priorities();
+        self.streams.write_frames(
+            TransmissionPriority::Critical,
+            active,
+            builder,
+            tokens,
+            frame_stats,
+        );
         if builder.is_full() {
             return;
         }
@@ -2437,6 +2458,7 @@ impl Connection {
 
         self.streams.write_frames(
             TransmissionPriority::Important,
+            active,
             builder,
             tokens,
             frame_stats,
@@ -2458,7 +2480,7 @@ impl Connection {
 
         for prio in [TransmissionPriority::High, TransmissionPriority::Normal] {
             self.streams
-                .write_frames(prio, builder, tokens, &mut stats.frame_tx);
+                .write_frames(prio, active, builder, tokens, &mut stats.frame_tx);
             if builder.is_full() {
                 return;
             }
@@ -2490,8 +2512,13 @@ impl Connection {
             return;
         }
 
-        self.streams
-            .write_frames(TransmissionPriority::Low, builder, tokens, frame_stats);
+        self.streams.write_frames(
+            TransmissionPriority::Low,
+            active,
+            builder,
+            tokens,
+            frame_stats,
+        );
     }
 
     // Maybe send a probe.  Return true if the packet was ack-eliciting.
@@ -2701,7 +2728,7 @@ impl Connection {
         max_datagrams: NonZeroUsize,
     ) -> Res<SendOptionBatch> {
         let packet_tos = path.borrow().tos();
-        let mut send_buffer = Vec::new();
+        let mut send_buffer = self.recycled_buffer.take();
         let mut max_datagram_size = None;
         let mut num_datagrams = 0;
         let mtu = path.borrow().plpmtu();
@@ -2772,6 +2799,7 @@ impl Connection {
                 SendOption::No(paced) => {
                     if num_datagrams == 0 {
                         debug_assert!(send_buffer.is_empty());
+                        self.recycled_buffer.recycle(send_buffer);
                         return Ok(SendOptionBatch::No(paced));
                     }
                     break;
@@ -2780,13 +2808,16 @@ impl Connection {
         }
 
         debug_assert!(!send_buffer.is_empty());
-        let batch = path.borrow_mut().datagram_batch(
-            send_buffer,
-            packet_tos,
-            num_datagrams,
-            max_datagram_size.ok_or(Error::Internal)?,
-            &mut self.stats.borrow_mut(),
-        );
+        let batch = path
+            .borrow_mut()
+            .datagram_batch(
+                send_buffer,
+                packet_tos,
+                num_datagrams,
+                max_datagram_size.ok_or(Error::Internal)?,
+                &mut self.stats.borrow_mut(),
+            )
+            .with_recycling(self.recycled_buffer.clone());
 
         Ok(SendOptionBatch::Yes(batch))
     }
