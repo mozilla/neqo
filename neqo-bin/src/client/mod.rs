@@ -459,13 +459,12 @@ impl<'a, H: Handler> Runner<'a, H> {
         }
     }
 
-    async fn run(mut self) -> Res<Vec<ResumptionToken>> {
+    async fn run(mut self) -> (Res<()>, Vec<ResumptionToken>) {
         let res = self.transfer().await;
         if self.args.shared.stats_enabled() {
             report_stats(&self.client.stats(), self.args.shared.stats_file.as_deref());
         }
-        res?;
-        Ok(self.handler.take_tokens())
+        (res, self.handler.take_tokens())
     }
 
     async fn transfer(&mut self) -> Res<()> {
@@ -686,22 +685,23 @@ pub async fn client(mut args: Args) -> Res<()> {
                 first = false;
 
                 let token = store.take(&key);
-                let tokens = if args.shared.alpn == "h3" {
+                let (res, tokens) = if args.shared.alpn == "h3" {
                     let client =
                         http3::create_client(&args, real_local, remote_addr, &host, token)?;
 
                     let handler = http3::Handler::new(to_request, args.clone());
 
-                    Box::pin(Runner::new(&mut socket, client, handler, &args).run()).await?
+                    Box::pin(Runner::new(&mut socket, client, handler, &args).run()).await
                 } else {
                     let client =
                         http09::create_client(&args, real_local, remote_addr, &host, token)?;
 
                     let handler = http09::Handler::new(to_request, &args);
 
-                    Box::pin(Runner::new(&mut socket, client, handler, &args).run()).await?
+                    Box::pin(Runner::new(&mut socket, client, handler, &args).run()).await
                 };
                 store.extend(&key, tokens);
+                res?;
             }
         }
         Ok(())
