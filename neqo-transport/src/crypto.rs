@@ -25,7 +25,7 @@ use std::{
 };
 
 use enum_map::{Enum as _, EnumMap};
-use neqo_common::{Buffer, Encoder, Role, hex::Hex, to_u64};
+use neqo_common::{Buffer, Decoder, Encoder, Role, hex::Hex, to_u64};
 pub use nss::Epoch;
 use nss::{
     Agent, AntiReplay, Cipher, Error as CryptoError, HandshakeState, Mode, PrivateKey, PublicKey,
@@ -48,7 +48,7 @@ use crate::{
     stats::FrameStats,
     tparams::{TpZeroRttChecker, TransportParameters, TransportParametersHandler},
     tracking::PacketNumberSpace,
-    version::Version,
+    version::{self, Version},
 };
 
 /// The number of invocations remaining on a write cipher before we try
@@ -499,6 +499,28 @@ impl Crypto {
 impl Display for Crypto {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         write!(f, "Crypto")
+    }
+}
+
+/// The fields of a resumption token, as encoded by [`Crypto::create_resumption_token`].
+pub struct ResumptionTokenFields<'a> {
+    pub version: version::Wire,
+    pub rtt: u64,
+    pub tps: &'a [u8],
+    pub new_token: &'a [u8],
+    pub tls_token: &'a [u8],
+}
+
+impl<'a> ResumptionTokenFields<'a> {
+    pub fn decode(token: &'a [u8]) -> Option<Self> {
+        let mut dec = Decoder::from(token);
+        Some(Self {
+            version: dec.decode_uint()?,
+            rtt: dec.decode_varint()?,
+            tps: dec.decode_vvec()?,
+            new_token: dec.decode_vvec()?,
+            tls_token: dec.decode_remainder(),
+        })
     }
 }
 

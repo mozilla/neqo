@@ -424,6 +424,21 @@ impl Http3Client {
         })
     }
 
+    /// Splits a resumption token into its SETTINGS and transport resumption token.
+    fn decode_resumption_token(token: &[u8]) -> Option<(&[u8], &[u8])> {
+        let mut dec = Decoder::from(token);
+        let settings = dec.decode_vvec()?;
+        Some((settings, dec.decode_remainder()))
+    }
+
+    /// Returns the TLS resumption token inside a token from
+    /// [`Http3ClientEvent::ResumptionToken`], or `None` if the token is malformed.
+    #[must_use]
+    pub fn tls_resumption_token(token: &[u8]) -> Option<&[u8]> {
+        let (_, transport_token) = Self::decode_resumption_token(token)?;
+        Connection::tls_resumption_token(transport_token)
+    }
+
     /// This may be call if an application has a resumption token. This must be called before
     /// connection starts.
     ///
@@ -441,8 +456,8 @@ impl Http3Client {
         if self.base_handler.state() != &Http3State::Initializing {
             return Err(Error::InvalidState);
         }
-        let mut dec = Decoder::from(token.as_ref());
-        let Some(settings_slice) = dec.decode_vvec() else {
+        let Some((settings_slice, transport_token)) = Self::decode_resumption_token(token.as_ref())
+        else {
             return Err(Error::InvalidResumptionToken);
         };
         trace!("[{self}]   settings {}", HexWithLen::new(settings_slice));
@@ -452,9 +467,8 @@ impl Http3Client {
             settings.decode_frame_contents(&mut dec_settings),
             Error::InvalidResumptionToken,
         )?;
-        let tok = dec.decode_remainder();
-        trace!("[{self}]   Transport token [{}]", tok.len());
-        self.conn.enable_resumption(now, tok)?;
+        trace!("[{self}]   Transport token [{}]", transport_token.len());
+        self.conn.enable_resumption(now, transport_token)?;
         if self.conn.state().closed() {
             let state = self.conn.state().clone();
             let res = self
@@ -3971,6 +3985,24 @@ mod tests {
         assert!(client.events().any(zerortt_event));
 
         (client, server, token)
+    }
+
+    #[test]
+    fn tls_resumption_token() {
+        let mut client = default_http3_client();
+        let mut server = TestServer::new();
+        connect_with(&mut client, &mut server);
+        let token = exchange_token(&mut client, &mut server.conn);
+        let token = token.as_ref();
+
+        let (_, transport_token) = Http3Client::decode_resumption_token(token).unwrap();
+        let tls_token = Connection::tls_resumption_token(transport_token).unwrap();
+        assert!(!tls_token.is_empty());
+        assert_eq!(Http3Client::tls_resumption_token(token), Some(tls_token));
+
+        for len in 0..token.len() - transport_token.len() {
+            assert_eq!(Http3Client::tls_resumption_token(&token[..len]), None);
+        }
     }
 
     #[test]
