@@ -185,7 +185,7 @@ mod tests {
     use crate::{now, temp_dir::TempDir};
 
     const ORIGIN: &str = "a:443";
-    const LIFETIME: Duration = Duration::from_secs(3600);
+    const LIFETIME: Duration = Duration::from_hours(1);
 
     fn token(kind: TokenKind, expiration: Instant) -> ResumptionToken {
         ResumptionToken::new_with_kind_and_early_data(kind, expiration, 7)
