@@ -432,7 +432,6 @@ mod tests {
     };
 
     #[tokio::test]
-    #[cfg_attr(target_os = "netbsd", ignore = "FIXME: Test fails on NetBSD.")]
     async fn write_qlog_file() {
         test_fixture::fixture_init();
 
