@@ -3286,7 +3286,7 @@ impl Connection {
         self.tps.borrow().version() != self.conn_params.get_versions().initial()
     }
 
-    /// Validate the `version_negotiation` transport parameter from the peer.
+    /// Validate the `version_information` transport parameter from the peer.
     fn validate_versions(&self) -> Res<()> {
         let tph = self.tps.borrow();
         let remote_tps = tph.remote_handshake().ok_or(Error::TransportParameter)?;
@@ -3313,8 +3313,7 @@ impl Connection {
             } else {
                 // 3. RFC 9368, Section 4: after Version Negotiation, check that
                 // we would have attempted the same version.
-                let mut all_versions = other.to_owned();
-                all_versions.push(current);
+                let all_versions = [other, &[current]].concat();
                 if !other.is_empty()
                     && self.conn_params.get_versions().preferred(&all_versions)
                         == Some(tph.version())
