@@ -477,10 +477,8 @@ mod tests {
         ]);
         let (mut server, local_addrs) = server::run(server_args).unwrap();
         let addr = local_addrs.into_iter().find(SocketAddr::is_ipv6).unwrap();
-        let key = format!(
-            "h3 {}",
-            SocketAddr::new(Ipv6Addr::LOCALHOST.into(), addr.port())
-        );
+        let origin = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), addr.port()).to_string();
+        let key = TokenStore::key("h3", &origin);
 
         let run_client = || {
             let mut client_args = client::Args::new(Some(addr), 1, 0, 1);

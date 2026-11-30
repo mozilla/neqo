@@ -92,6 +92,10 @@ pub struct TokenStore {
 }
 
 impl TokenStore {
+    pub fn key(alpn: &str, origin: &str) -> String {
+        format!("{alpn} {origin}")
+    }
+
     pub fn load(path: &Path) -> Res<Self> {
         Self::read(path).map_err(in_file(path))
     }

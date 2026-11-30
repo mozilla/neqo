@@ -651,7 +651,7 @@ pub async fn client(mut args: Args) -> Res<()> {
     let res: Res<()> = async {
         for ((host, port), mut urls) in origins {
             let origin = format!("{host}:{port}");
-            let key = format!("{} {origin}", args.shared.alpn);
+            let key = TokenStore::key(&args.shared.alpn, &origin);
             let remote_addr = origin.to_socket_addrs()?.find(|addr| {
                 !matches!(
                     (addr, args.ipv4_only, args.ipv6_only),
