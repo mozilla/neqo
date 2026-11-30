@@ -12,7 +12,7 @@ use std::{
     fmt::Display,
     fs::File,
     io::{BufWriter, Write as _},
-    iter, mem,
+    mem,
     net::SocketAddr,
     num::NonZeroUsize,
     path::PathBuf,
@@ -69,11 +69,9 @@ pub fn create_client(
     hostname: &str,
     resumption_token: Option<ResumptionToken>,
 ) -> Res<Http3Client> {
-    with_resumption(
-        resumption_token,
-        || new_client(args, local_addr, remote_addr, hostname),
-        |client, token| Ok(client.enable_resumption(now(), token)?),
-    )
+    with_resumption(resumption_token, || {
+        new_client(args, local_addr, remote_addr, hostname)
+    })
 }
 
 fn new_client(
@@ -172,6 +170,14 @@ impl super::Client for Http3Client {
         self.transport_stats()
     }
 
+    fn take_resumption_token(&mut self, now: Instant) -> Option<ResumptionToken> {
+        self.take_resumption_token(now)
+    }
+
+    fn enable_resumption(&mut self, now: Instant, token: ResumptionToken) -> Res<()> {
+        Ok(self.enable_resumption(now, token)?)
+    }
+
     fn has_events(&self) -> bool {
         Provider::has_events(self)
     }
@@ -260,14 +266,7 @@ impl super::Handler for Handler {
             }
         }
 
-        // Fallback in case the connection closes before NEW_TOKEN arrives.
-        let done = self.url_handler.done();
-        if done && self.url_handler.args.needs_resumption_tokens() {
-            self.tokens
-                .extend(iter::from_fn(|| client.take_resumption_token(now())));
-        }
-
-        Ok(done)
+        Ok(self.url_handler.done())
     }
 
     fn take_tokens(&mut self) -> Vec<ResumptionToken> {

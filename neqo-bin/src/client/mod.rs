@@ -9,6 +9,7 @@ use std::{
     fmt::Display,
     fs::{File, OpenOptions, create_dir_all},
     io::{self, BufWriter, ErrorKind},
+    iter, mem,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs as _},
     num::NonZeroUsize,
     path::PathBuf,
@@ -187,7 +188,7 @@ impl Args {
             server_addr.map_or_else(|| "[::1]:12345".into(), |a| format!("[::1]:{}", a.port()));
         Self {
             shared: SharedArgs::default(),
-            urls: std::iter::repeat_n(
+            urls: iter::repeat_n(
                 format!("http://{addr}/{download_size}")
                     .parse::<Url>()
                     .unwrap(),
@@ -426,6 +427,8 @@ trait Client {
         S: AsRef<str> + Display;
     fn is_closed(&self) -> Result<CloseState, CloseReason>;
     fn stats(&self) -> neqo_transport::Stats;
+    fn take_resumption_token(&mut self, now: Instant) -> Option<ResumptionToken>;
+    fn enable_resumption(&mut self, now: Instant, token: ResumptionToken) -> Res<()>;
 }
 
 struct Runner<'a, H: Handler> {
@@ -464,7 +467,12 @@ impl<'a, H: Handler> Runner<'a, H> {
         if self.args.shared.stats_enabled() {
             report_stats(&self.client.stats(), self.args.shared.stats_file.as_deref());
         }
-        (res, self.handler.take_tokens())
+        let mut tokens = self.handler.take_tokens();
+        // Fallback in case the connection closes before NEW_TOKEN arrives.
+        if self.args.needs_resumption_tokens() {
+            tokens.extend(iter::from_fn(|| self.client.take_resumption_token(now())));
+        }
+        (res, tokens)
     }
 
     async fn transfer(&mut self) -> Res<()> {
@@ -603,16 +611,13 @@ fn urls_by_origin(urls: &[Url]) -> impl Iterator<Item = ((String, u16), VecDeque
         .into_iter()
 }
 
-/// Creates a client with `new` and applies `token` with `resume`; if that fails, creates a fresh
-/// client without it.
-fn with_resumption<C>(
-    token: Option<ResumptionToken>,
-    new: impl Fn() -> Res<C>,
-    resume: impl FnOnce(&mut C, ResumptionToken) -> Res<()>,
-) -> Res<C> {
+/// Creates a client with `new` and enables resumption with `token`, or without it if that fails.
+fn with_resumption<C: Client>(token: Option<ResumptionToken>, new: impl Fn() -> Res<C>) -> Res<C> {
     let mut client = new()?;
     if let Some(token) = token
-        && let Err(e) = resume(&mut client, token)
+        && let Err(e) = client
+            .enable_resumption(now(), token)
+            .and_then(|()| client.is_closed().map(drop).map_err(Error::from))
     {
         warn!("Resumption token not usable, connecting without it: {e}");
         client = new()?;
@@ -679,22 +684,25 @@ pub async fn client(mut args: Args) -> Res<()> {
                 let to_request = if (args.resume && first) || args.download_in_series {
                     urls.pop_front().into_iter().collect()
                 } else {
-                    std::mem::take(&mut urls)
+                    mem::take(&mut urls)
                 };
 
                 first = false;
 
                 let token = store.take(&key);
+                let unused = token.clone();
+                let restore = |_: &Error| store.extend(&key, unused);
                 let (res, tokens) = if args.shared.alpn == "h3" {
-                    let client =
-                        http3::create_client(&args, real_local, remote_addr, &host, token)?;
+                    let client = http3::create_client(&args, real_local, remote_addr, &host, token)
+                        .inspect_err(restore)?;
 
                     let handler = http3::Handler::new(to_request, args.clone());
 
                     Box::pin(Runner::new(&mut socket, client, handler, &args).run()).await
                 } else {
                     let client =
-                        http09::create_client(&args, real_local, remote_addr, &host, token)?;
+                        http09::create_client(&args, real_local, remote_addr, &host, token)
+                            .inspect_err(restore)?;
 
                     let handler = http09::Handler::new(to_request, &args);
 

@@ -476,6 +476,7 @@ impl Http3Client {
     /// H3 settings. Use as a fallback when the `ResumptionToken` event has not
     /// fired before the connection closes (e.g., `NEW_TOKEN` never arrived).
     pub fn take_resumption_token(&mut self, now: Instant) -> Option<ResumptionToken> {
+        self.base_handler.get_settings()?; // Taking the ticket before the server's SETTINGS arrive would lose it.
         let transport_token = self.conn.take_resumption_token(now)?;
         self.encode_resumption_token(&transport_token)
     }

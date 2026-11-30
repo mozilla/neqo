@@ -102,24 +102,25 @@ impl TokenStore {
 
     fn read(path: &Path) -> Res<Self> {
         let json = match fs::read_to_string(path) {
-            Ok(json) => json,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 info!("No token store at {}", path.display());
-                return Ok(Self::default());
+                String::new()
             }
-            Err(e) => return Err(e.into()),
+            res => res?,
         };
+        if json.trim().is_empty() {
+            return Ok(Self::default());
+        }
         let stored: BTreeMap<String, Vec<StoredToken>> = serde_json::from_str(&json)?;
         let clock = Clock::new();
         let tokens = stored
             .into_iter()
-            .map(|(origin, list)| {
+            .map(|(key, list)| {
                 let list = list
                     .into_iter()
                     .map(|t| t.into_resumption_token(&clock))
-                    .filter(|t| t.expiration_time() > clock.instant)
                     .collect();
-                (origin, list)
+                (key, list)
             })
             .collect();
         Ok(Self { tokens })
@@ -133,19 +134,19 @@ impl TokenStore {
         let stored: BTreeMap<_, Vec<_>> = self
             .tokens
             .iter()
-            .filter_map(|(origin, list)| {
+            .filter_map(|(key, list)| {
                 let list: Vec<_> = list
                     .iter()
                     .filter(|t| {
                         let plaintext = t.is_plaintext();
                         if !plaintext {
-                            error!("Not saving encrypted resumption token for {origin}");
+                            error!("Not saving encrypted resumption token for {key}");
                         }
                         plaintext && t.expiration_time() > clock.instant
                     })
                     .map(|t| StoredToken::new(t, clock))
                     .collect();
-                (!list.is_empty()).then_some((origin, list))
+                (!list.is_empty()).then_some((key, list))
             })
             .collect();
         let tmp = path.with_added_extension("tmp");
@@ -155,9 +156,9 @@ impl TokenStore {
         Ok(fs::rename(tmp, path)?)
     }
 
-    /// Removes and returns the unexpired token for `origin` that expires last.
-    pub fn take(&mut self, origin: &str) -> Option<ResumptionToken> {
-        let tokens = self.tokens.get_mut(origin)?;
+    /// Removes and returns the unexpired token for `key` that expires last.
+    pub fn take(&mut self, key: &str) -> Option<ResumptionToken> {
+        let tokens = self.tokens.get_mut(key)?;
         let now = now();
         tokens.retain(|t| t.expiration_time() > now);
         let (last, _) = tokens
@@ -167,16 +168,17 @@ impl TokenStore {
         Some(tokens.swap_remove(last))
     }
 
-    pub fn extend<I: IntoIterator<Item = ResumptionToken>>(&mut self, origin: &str, tokens: I) {
+    /// Unbounded; unused older tokens are kept until they expire, which is fine for example code.
+    pub fn extend<I: IntoIterator<Item = ResumptionToken>>(&mut self, key: &str, tokens: I) {
         self.tokens
-            .entry(origin.to_owned())
+            .entry(key.to_owned())
             .or_default()
             .extend(tokens);
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::{
         fs,
         path::PathBuf,
@@ -188,15 +190,19 @@ mod tests {
     use super::{Clock, Error, TokenStore};
     use crate::{now, temp_dir::TempDir};
 
-    const ORIGIN: &str = "a:443";
+    const KEY: &str = "h3 a:443";
     const LIFETIME: Duration = Duration::from_hours(1);
 
     fn token(kind: TokenKind, expiration: Instant) -> ResumptionToken {
         ResumptionToken::new_with_kind_and_early_data(kind, expiration, 7)
     }
 
-    fn valid(bytes: &[u8]) -> ResumptionToken {
-        token(TokenKind::Plaintext(bytes.to_vec()), now() + LIFETIME)
+    fn plaintext(bytes: &[u8], expiration: Instant) -> ResumptionToken {
+        token(TokenKind::Plaintext(bytes.to_vec()), expiration)
+    }
+
+    pub fn valid(bytes: &[u8]) -> ResumptionToken {
+        plaintext(bytes, now() + LIFETIME)
     }
 
     fn path(dir: &TempDir) -> PathBuf {
@@ -215,7 +221,7 @@ mod tests {
         let path = path(&dir);
         TokenStore::default().save(&path).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
-        assert!(TokenStore::load(&path).unwrap().take(ORIGIN).is_none());
+        assert!(TokenStore::load(&path).unwrap().take(KEY).is_none());
     }
 
     #[test]
@@ -225,25 +231,24 @@ mod tests {
         let clock = Clock::new();
         let expiration = clock.instant + LIFETIME;
         let mut store = TokenStore::default();
-        store.extend(
-            ORIGIN,
-            [token(TokenKind::Plaintext(vec![1, 2, 3]), expiration)],
-        );
+        store.extend(KEY, [plaintext(&[1, 2, 3], expiration)]);
         store.save_at(&path, &clock).unwrap();
         let n = clock.unix_secs(expiration);
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             format!(
-                r#"{{"a:443":[{{"expiration_time":{n},"max_early_data_size":7,"token":"010203"}}]}}"#
+                r#"{{"h3 a:443":[{{"expiration_time":{n},"max_early_data_size":7,"token":"010203"}}]}}"#
             )
         );
     }
 
     #[test]
-    fn load_missing_is_empty() {
+    fn load_missing_or_empty_is_empty() {
         let dir = TempDir::new();
-        let mut store = TokenStore::load(&dir.path().join("missing.json")).unwrap();
-        assert!(store.take(ORIGIN).is_none());
+        let path = path(&dir);
+        assert!(TokenStore::load(&path).unwrap().take(KEY).is_none());
+        fs::write(&path, " \n").unwrap();
+        assert!(TokenStore::load(&path).unwrap().take(KEY).is_none());
     }
 
     #[test]
@@ -271,30 +276,24 @@ mod tests {
     #[test]
     fn newest_first_used_once() {
         let mut store = TokenStore::default();
-        store.extend(
-            ORIGIN,
-            [
-                token(TokenKind::Plaintext(vec![2]), now() + 2 * LIFETIME),
-                valid(&[1]),
-            ],
-        );
-        assert_eq!(store.take(ORIGIN).unwrap().as_ref(), [2]);
-        assert_eq!(store.take(ORIGIN).unwrap().as_ref(), [1]);
-        assert!(store.take(ORIGIN).is_none());
+        store.extend(KEY, [plaintext(&[2], now() + 2 * LIFETIME), valid(&[1])]);
+        assert_eq!(store.take(KEY).unwrap().as_ref(), [2]);
+        assert_eq!(store.take(KEY).unwrap().as_ref(), [1]);
+        assert!(store.take(KEY).is_none());
     }
 
     #[test]
-    fn origins_separate() {
+    fn keys_separate() {
         let mut store = TokenStore::default();
-        store.extend(ORIGIN, [valid(&[1])]);
-        assert!(store.take("b:443").is_none());
+        store.extend(KEY, [valid(&[1])]);
+        assert!(store.take("h3 b:443").is_none());
     }
 
     #[test]
     fn expired_dropped() {
         let mut store = TokenStore::default();
-        store.extend(ORIGIN, [token(TokenKind::Plaintext(vec![1]), now())]);
-        assert!(save_load(&store, &TempDir::new()).take(ORIGIN).is_none());
+        store.extend(KEY, [plaintext(&[1], now())]);
+        assert!(save_load(&store, &TempDir::new()).take(KEY).is_none());
     }
 
     #[test]
@@ -303,42 +302,37 @@ mod tests {
         let path = path(&dir);
         fs::write(
             &path,
-            r#"{"a:443":[{"expiration_time":1,"max_early_data_size":7,"token":"01"}]}"#,
+            r#"{"h3 a:443":[{"expiration_time":1,"max_early_data_size":7,"token":"01"}]}"#,
         )
         .unwrap();
-        let mut store = TokenStore::load(&path).unwrap();
-        assert!(store.tokens[ORIGIN].is_empty());
-        assert!(store.take(ORIGIN).is_none());
+        assert!(TokenStore::load(&path).unwrap().take(KEY).is_none());
     }
 
     #[test]
     fn expired_not_taken() {
         let mut store = TokenStore::default();
-        store.extend(
-            ORIGIN,
-            [valid(&[1]), token(TokenKind::Plaintext(vec![2]), now())],
-        );
-        assert_eq!(store.take(ORIGIN).unwrap().as_ref(), [1]);
-        assert!(store.take(ORIGIN).is_none());
+        store.extend(KEY, [valid(&[1]), plaintext(&[2], now())]);
+        assert_eq!(store.take(KEY).unwrap().as_ref(), [1]);
+        assert!(store.take(KEY).is_none());
     }
 
     #[test]
     fn encrypted_skipped() {
         let mut store = TokenStore::default();
         store.extend(
-            ORIGIN,
+            KEY,
             [token(TokenKind::Encrypted(vec![1]), now() + LIFETIME)],
         );
-        assert!(save_load(&store, &TempDir::new()).take(ORIGIN).is_none());
+        assert!(save_load(&store, &TempDir::new()).take(KEY).is_none());
     }
 
     #[test]
     fn unused_loaded_token_resaved() {
         let dir = TempDir::new();
         let mut store = TokenStore::default();
-        store.extend(ORIGIN, [valid(&[1, 2, 3])]);
+        store.extend(KEY, [valid(&[1, 2, 3])]);
         let mut store = save_load(&save_load(&store, &dir), &dir);
-        let t = store.take(ORIGIN).unwrap();
+        let t = store.take(KEY).unwrap();
         assert_eq!(t.as_ref(), [1, 2, 3]);
         assert!(t.is_plaintext());
         assert_eq!(t.max_early_data_size(), 7);
@@ -354,9 +348,9 @@ mod tests {
         let dir = TempDir::new();
         let path = path(&dir);
         let mut store = TokenStore::default();
-        store.extend(ORIGIN, [valid(&[1])]);
+        store.extend(KEY, [valid(&[1])]);
         let mut store = save_load(&store, &dir);
-        assert!(store.take(ORIGIN).is_some());
+        assert!(store.take(KEY).is_some());
         store.save(&path).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
     }

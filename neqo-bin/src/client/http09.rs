@@ -12,7 +12,7 @@ use std::{
     fmt::Display,
     fs::File,
     io::{BufWriter, Write as _},
-    iter, mem,
+    mem,
     net::SocketAddr,
     num::NonZeroUsize,
     path::PathBuf,
@@ -112,16 +112,7 @@ impl super::Handler for Handler<'_> {
             }
         }
 
-        if !self.streams.is_empty() || !self.url_queue.is_empty() {
-            return Ok(false);
-        }
-
-        if self.args.needs_resumption_tokens() {
-            self.tokens
-                .extend(iter::from_fn(|| client.take_resumption_token(now())));
-        }
-
-        Ok(true)
+        Ok(self.streams.is_empty() && self.url_queue.is_empty())
     }
 
     fn take_tokens(&mut self) -> Vec<ResumptionToken> {
@@ -140,36 +131,9 @@ pub fn create_client(
         "hq-29" | "hq-30" | "hq-31" | "hq-32" => args.shared.alpn.as_str(),
         _ => "hq-interop",
     };
-    let new = || {
-        let cid_generator: Rc<RefCell<dyn ConnectionIdGenerator>> = if args.cid_len == 0 {
-            Rc::new(RefCell::new(EmptyConnectionIdGenerator::default()))
-        } else {
-            Rc::new(RefCell::new(RandomConnectionIdGenerator::new(
-                args.cid_len.into(),
-            )))
-        };
-        Ok(Connection::new_client(
-            hostname,
-            &[alpn],
-            cid_generator,
-            local_addr,
-            remote_addr,
-            args.connection_parameters(alpn),
-            now(),
-        )?)
-    };
-    let mut client = with_resumption(resumption_token, new, |client, token| {
-        client.enable_resumption(now(), token)?;
-        client
-            .state()
-            .error()
-            .map_or(Ok(()), |e| Err(e.clone().into()))
+    let mut client = with_resumption(resumption_token, || {
+        new_client(args, local_addr, remote_addr, hostname, alpn)
     })?;
-
-    let ciphers = args.get_ciphers();
-    if !ciphers.is_empty() {
-        client.set_ciphers(&ciphers)?;
-    }
 
     client.set_qlog(qlog_new(
         args,
@@ -177,6 +141,36 @@ pub fn create_client(
         client.odcid().ok_or(Error::Internal)?,
     )?);
 
+    Ok(client)
+}
+
+fn new_client(
+    args: &Args,
+    local_addr: SocketAddr,
+    remote_addr: SocketAddr,
+    hostname: &str,
+    alpn: &str,
+) -> Res<Connection> {
+    let cid_generator: Rc<RefCell<dyn ConnectionIdGenerator>> = if args.cid_len == 0 {
+        Rc::new(RefCell::new(EmptyConnectionIdGenerator::default()))
+    } else {
+        Rc::new(RefCell::new(RandomConnectionIdGenerator::new(
+            args.cid_len.into(),
+        )))
+    };
+    let mut client = Connection::new_client(
+        hostname,
+        &[alpn],
+        cid_generator,
+        local_addr,
+        remote_addr,
+        args.connection_parameters(alpn),
+        now(),
+    )?;
+    let ciphers = args.get_ciphers();
+    if !ciphers.is_empty() {
+        client.set_ciphers(&ciphers)?;
+    }
     Ok(client)
 }
 
@@ -232,6 +226,14 @@ impl super::Client for Connection {
 
     fn stats(&self) -> neqo_transport::Stats {
         self.stats()
+    }
+
+    fn take_resumption_token(&mut self, now: Instant) -> Option<ResumptionToken> {
+        self.take_resumption_token(now)
+    }
+
+    fn enable_resumption(&mut self, now: Instant, token: ResumptionToken) -> Res<()> {
+        Ok(self.enable_resumption(now, token)?)
     }
 
     fn has_events(&self) -> bool {
