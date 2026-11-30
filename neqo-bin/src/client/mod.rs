@@ -725,17 +725,45 @@ fn save_tokens(args: &Args, store: &TokenStore) {
 #[cfg(test)]
 mod tests {
     use std::{
+        mem,
         net::{Ipv6Addr, SocketAddr},
         path::PathBuf,
     };
 
     use neqo_common::Encoder;
     use neqo_http3::Http3State;
-    use neqo_transport::{State, Version};
+    use neqo_transport::{Connection, State, Version};
     use nss::ResumptionToken;
 
-    use super::{Args, http3, http09};
-    use crate::now;
+    use super::{Args, Error, Handler, Res, Runner, http3, http09};
+    use crate::{now, udp::Socket};
+
+    struct FailingHandler(Vec<ResumptionToken>);
+
+    impl Handler for FailingHandler {
+        type Client = Connection;
+
+        fn handle(&mut self, _client: &mut Connection) -> Res<bool> {
+            Err(Error::Application(42))
+        }
+
+        fn take_tokens(&mut self) -> Vec<ResumptionToken> {
+            mem::take(&mut self.0)
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_transfer_returns_tokens() {
+        test_fixture::fixture_init();
+        let args = Args::new(None, 1, 0, 1);
+        let mut socket = Socket::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))).unwrap();
+        let token = ResumptionToken::new(b"t".to_vec(), now());
+        let handler = FailingHandler(vec![token.clone()]);
+        let runner = Runner::new(&mut socket, test_fixture::default_client(), handler, &args);
+        let (res, tokens) = runner.run().await;
+        assert!(matches!(res, Err(Error::Application(42))));
+        assert_eq!(tokens, [token]);
+    }
 
     fn export_enabled(token_store: Option<PathBuf>) -> bool {
         let mut args = Args::new(None, 1, 0, 1);
