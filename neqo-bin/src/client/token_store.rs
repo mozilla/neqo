@@ -149,7 +149,7 @@ impl TokenStore {
             })
             .collect();
         let tmp = path.with_added_extension("tmp");
-        let mut file = File::create(&tmp)?; // Default permissions suffice for a test client.
+        let mut file = File::create(&tmp)?; // Default permissions suffice for example code.
         file.write_all(&serde_json::to_vec(&stored)?)?;
         file.sync_all()?;
         Ok(fs::rename(tmp, path)?)
