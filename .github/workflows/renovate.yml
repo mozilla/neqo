@@ -1,7 +1,7 @@
 name: Renovate
 on:
   schedule:
-    - cron: "0 0 * * 1" # Weekly on Monday
+    - cron: "0 0 1 * *" # Monthly on the 1st
   workflow_dispatch:
 
 permissions: {}

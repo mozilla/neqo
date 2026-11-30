@@ -7,7 +7,7 @@ updates:
   - package-ecosystem: "cargo" # zizmor: ignore[dependabot-cooldown] Updates are disabled below.
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     # Disable version and security updates.
     # <https://docs.github.com/en/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file#open-pull-requests-limit>
     open-pull-requests-limit: 0
@@ -21,7 +21,7 @@ updates:
       - "/.github/actions/*"
       - "/"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     open-pull-requests-limit: 99
     groups:
       mozilla-actions:
@@ -44,7 +44,7 @@ updates:
   - package-ecosystem: "docker"
     directory: "/qns"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     open-pull-requests-limit: 99
     cooldown:
       default-days: 10
