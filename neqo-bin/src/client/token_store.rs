@@ -85,7 +85,7 @@ fn in_file(path: &Path) -> impl FnOnce(Error) -> Error {
     move |e| Error::TokenStore(path.to_owned(), Box::new(e))
 }
 
-/// Resumption tokens per origin (`host:port`).
+/// Resumption tokens per ALPN and origin (`alpn host:port`).
 #[derive(Default)]
 pub struct TokenStore {
     tokens: BTreeMap<String, Vec<ResumptionToken>>,

@@ -652,6 +652,7 @@ pub async fn client(mut args: Args) -> Res<()> {
     let res: Res<()> = async {
         for ((host, port), mut urls) in origins {
             let origin = format!("{host}:{port}");
+            let key = format!("{} {origin}", args.shared.alpn);
             let remote_addr = origin.to_socket_addrs()?.find(|addr| {
                 !matches!(
                     (addr, args.ipv4_only, args.ipv6_only),
@@ -684,7 +685,7 @@ pub async fn client(mut args: Args) -> Res<()> {
 
                 first = false;
 
-                let token = store.take(&origin);
+                let token = store.take(&key);
                 let tokens = if args.shared.alpn == "h3" {
                     let client =
                         http3::create_client(&args, real_local, remote_addr, &host, token)?;
@@ -700,7 +701,7 @@ pub async fn client(mut args: Args) -> Res<()> {
 
                     Box::pin(Runner::new(&mut socket, client, handler, &args).run()).await?
                 };
-                store.extend(&origin, tokens);
+                store.extend(&key, tokens);
             }
         }
         Ok(())

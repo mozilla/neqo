@@ -477,7 +477,10 @@ mod tests {
         ]);
         let (mut server, local_addrs) = server::run(server_args).unwrap();
         let addr = local_addrs.into_iter().find(SocketAddr::is_ipv6).unwrap();
-        let origin = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), addr.port()).to_string();
+        let key = format!(
+            "h3 {}",
+            SocketAddr::new(Ipv6Addr::LOCALHOST.into(), addr.port())
+        );
 
         let run_client = || {
             let mut client_args = client::Args::new(Some(addr), 1, 0, 1);
@@ -487,7 +490,7 @@ mod tests {
         };
         let saved_tokens = || -> Vec<Vec<u8>> {
             let mut store = TokenStore::load(&token_store).unwrap();
-            iter::from_fn(|| store.take(&origin))
+            iter::from_fn(|| store.take(&key))
                 .map(|t| t.as_ref().to_vec())
                 .collect()
         };
@@ -500,7 +503,7 @@ mod tests {
             };
             saved.push(saved_tokens());
         }
-        assert!(!saved[0].is_empty(), "expect a saved token for {origin}");
+        assert!(!saved[0].is_empty(), "expect a saved token for {key}");
         assert!(!saved[1].contains(&saved[0][0]));
 
         let resumed: Vec<_> = fs::read_to_string(&stats_file)
