@@ -21,7 +21,7 @@ use std::{
 };
 
 use http::Uri as Url;
-use neqo_common::{Datagram, event::Provider};
+use neqo_common::{Datagram, event::Provider as _};
 use neqo_transport::{
     AppError, CloseReason, Connection, ConnectionEvent, ConnectionIdGenerator,
     EmptyConnectionIdGenerator, Error, OutputBatch, RandomConnectionIdGenerator, State, StreamId,
@@ -236,8 +236,11 @@ impl super::Client for Connection {
         Ok(self.enable_resumption(now, token)?)
     }
 
-    fn has_events(&self) -> bool {
-        Provider::has_events(self)
+    fn resumption_token(event: ConnectionEvent) -> Option<ResumptionToken> {
+        match event {
+            ConnectionEvent::ResumptionToken(token) => Some(token),
+            _ => None,
+        }
     }
 }
 

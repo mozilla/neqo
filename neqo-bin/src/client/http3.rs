@@ -21,7 +21,7 @@ use std::{
 };
 
 use http::Uri as Url;
-use neqo_common::{Datagram, event::Provider, hex::Hex};
+use neqo_common::{Datagram, event::Provider as _, hex::Hex};
 use neqo_http3::{Error, Http3Client, Http3ClientEvent, Http3Parameters, Http3State, Priority};
 use neqo_transport::{
     AppError, CloseReason, Connection, EmptyConnectionIdGenerator, OutputBatch,
@@ -178,8 +178,11 @@ impl super::Client for Http3Client {
         Ok(self.enable_resumption(now, token)?)
     }
 
-    fn has_events(&self) -> bool {
-        Provider::has_events(self)
+    fn resumption_token(event: Http3ClientEvent) -> Option<ResumptionToken> {
+        match event {
+            Http3ClientEvent::ResumptionToken(token) => Some(token),
+            _ => None,
+        }
     }
 }
 

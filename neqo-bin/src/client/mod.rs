@@ -34,7 +34,7 @@ use futures::{
     future::{Either, select},
 };
 use http::Uri as Url;
-use neqo_common::{Datagram, Role, qlog::Qlog};
+use neqo_common::{Datagram, Role, event::Provider, qlog::Qlog};
 use neqo_http3::Header;
 use neqo_transport::{
     AppError, CloseReason, ConnectionId, ConnectionParameters, OutputBatch, Version,
@@ -411,7 +411,7 @@ enum CloseState {
 }
 
 /// Network client, e.g. [`neqo_transport::Connection`] or [`neqo_http3::Http3Client`].
-trait Client {
+trait Client: Provider {
     const NO_ERROR: AppError;
 
     fn process_multiple_output(&mut self, now: Instant, max_datagrams: NonZeroUsize)
@@ -421,7 +421,6 @@ trait Client {
         dgrams: impl IntoIterator<Item = Datagram<&'a mut [u8]>>,
         now: Instant,
     );
-    fn has_events(&self) -> bool;
     fn close<S>(&mut self, now: Instant, app_error: AppError, msg: S)
     where
         S: AsRef<str> + Display;
@@ -429,6 +428,7 @@ trait Client {
     fn stats(&self) -> neqo_transport::Stats;
     fn take_resumption_token(&mut self, now: Instant) -> Option<ResumptionToken>;
     fn enable_resumption(&mut self, now: Instant, token: ResumptionToken) -> Res<()>;
+    fn resumption_token(event: Self::Event) -> Option<ResumptionToken>;
 }
 
 struct Runner<'a, H: Handler> {
@@ -468,8 +468,9 @@ impl<'a, H: Handler> Runner<'a, H> {
             report_stats(&self.client.stats(), self.args.shared.stats_file.as_deref());
         }
         let mut tokens = self.handler.take_tokens();
-        // Fallback in case the connection closes before NEW_TOKEN arrives.
         if self.args.needs_resumption_tokens() {
+            tokens.extend(self.client.events().filter_map(H::Client::resumption_token)); // Not yet seen by the handler.
+            // Fallback in case the connection closes before NEW_TOKEN arrives.
             tokens.extend(iter::from_fn(|| self.client.take_resumption_token(now())));
         }
         (res, tokens)
@@ -736,6 +737,7 @@ mod tests {
         mem,
         net::{IpAddr, Ipv6Addr, SocketAddr},
         path::PathBuf,
+        time::Duration,
     };
 
     use neqo_common::Encoder;
@@ -815,6 +817,20 @@ mod tests {
         assert!(matches!(res, Err(Error::Application(42))));
         assert_eq!(tokens.len(), 2); // The handler's token and the client's ticket.
         assert_eq!(tokens[0], token);
+    }
+
+    #[tokio::test]
+    async fn failed_transfer_returns_queued_token() {
+        test_fixture::fixture_init();
+        let mut args = Args::new(None, 1, 0, 1);
+        args.set_token_store(PathBuf::from("tokens.json"));
+        let mut socket = Socket::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))).unwrap();
+        let mut client = client_with_ticket();
+        _ = client.process_output(test_fixture::now() + Duration::from_secs(10)); // Releases the ticket as an event.
+        let runner = Runner::new(&mut socket, client, FailingHandler(Vec::new()), &args);
+        let (res, tokens) = runner.run().await;
+        assert!(matches!(res, Err(Error::Application(42))));
+        assert_eq!(tokens.len(), 1);
     }
 
     fn export_enabled(token_store: Option<PathBuf>) -> bool {
