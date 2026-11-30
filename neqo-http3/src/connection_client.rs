@@ -1582,7 +1582,10 @@ mod tests {
         connect_only_transport_with(client, server);
 
         send_and_receive_client_settings(client, server);
+        send_and_receive_server_settings(client, server);
+    }
 
+    fn send_and_receive_server_settings(client: &mut Http3Client, server: &mut TestServer) {
         server.create_control_stream();
 
         server.create_qpack_streams();
@@ -3946,6 +3949,19 @@ mod tests {
                 }
             })
             .unwrap()
+    }
+
+    #[test]
+    fn take_resumption_token_waits_for_settings() {
+        let (mut client, mut server) = connect_only_transport();
+        server.conn.send_ticket(now(), &[]).unwrap();
+        let out = server.conn.process_output(now());
+        client.process_input(out.dgram().unwrap(), now());
+        assert!(client.take_resumption_token(now()).is_none());
+
+        send_and_receive_client_settings(&mut client, &mut server);
+        send_and_receive_server_settings(&mut client, &mut server);
+        assert!(client.take_resumption_token(now()).is_some());
     }
 
     fn start_with_0rtt() -> (Http3Client, TestServer) {

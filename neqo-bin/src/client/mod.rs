@@ -734,7 +734,7 @@ fn save_tokens(args: &Args, store: &TokenStore) {
 mod tests {
     use std::{
         mem,
-        net::{Ipv6Addr, SocketAddr},
+        net::{IpAddr, Ipv6Addr, SocketAddr},
         path::PathBuf,
     };
 
@@ -742,9 +742,51 @@ mod tests {
     use neqo_http3::Http3State;
     use neqo_transport::{Connection, State, Version};
     use nss::ResumptionToken;
+    use test_fixture::DEFAULT_SERVER_NAME;
 
-    use super::{Args, Error, Handler, Res, Runner, http3, http09};
-    use crate::{now, udp::Socket};
+    use super::{
+        Args, Error, Handler, Res, Runner, TokenStore, client, http3, http09,
+        token_store::tests::valid, urls_by_origin,
+    };
+    use crate::{now, temp_dir::TempDir, udp::Socket};
+
+    const ADDR: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443);
+
+    /// Returns a client holding a session ticket that no `NEW_TOKEN` has released yet.
+    fn client_with_ticket() -> Connection {
+        let (mut client, mut server) = test_fixture::connect();
+        server.send_ticket(test_fixture::now(), &[]).unwrap();
+        let out = server.process_output(test_fixture::now());
+        client.process_input(out.dgram().unwrap(), test_fixture::now());
+        client
+    }
+
+    #[test]
+    fn hq_ciphers_set_with_resumption() {
+        let mut args = Args::new(None, 1, 0, 1);
+        args.shared.ciphers = vec!["TLS_CHACHA20_POLY1305_SHA256".into()];
+        let token = client_with_ticket().take_resumption_token(test_fixture::now());
+        let client = http09::create_client(&args, ADDR, ADDR, DEFAULT_SERVER_NAME, token).unwrap();
+        assert_eq!(*client.state(), State::WaitInitial);
+    }
+
+    #[tokio::test]
+    async fn failed_client_creation_keeps_token() {
+        test_fixture::fixture_init();
+        let dir = TempDir::new();
+        let path = dir.path().join("tokens.json");
+        let mut args = Args::new(None, 1, 0, 1);
+        let ((host, port), _) = urls_by_origin(&args.urls).next().unwrap();
+        let key = TokenStore::key("h3", &format!("{host}:{port}"));
+        let mut store = TokenStore::default();
+        store.extend(&key, [valid(b"t")]);
+        store.save(&path).unwrap();
+        args.set_token_store(path.clone());
+        args.set_qlog_dir(path.clone()); // Not a directory, so creating the client fails.
+        assert!(client(args).await.is_err());
+        let token = TokenStore::load(&path).unwrap().take(&key).unwrap();
+        assert_eq!(token.as_ref(), b"t");
+    }
 
     struct FailingHandler(Vec<ResumptionToken>);
 
@@ -763,14 +805,16 @@ mod tests {
     #[tokio::test]
     async fn failed_transfer_returns_tokens() {
         test_fixture::fixture_init();
-        let args = Args::new(None, 1, 0, 1);
+        let mut args = Args::new(None, 1, 0, 1);
+        args.set_token_store(PathBuf::from("tokens.json"));
         let mut socket = Socket::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))).unwrap();
         let token = ResumptionToken::new(b"t".to_vec(), now());
         let handler = FailingHandler(vec![token.clone()]);
-        let runner = Runner::new(&mut socket, test_fixture::default_client(), handler, &args);
+        let runner = Runner::new(&mut socket, client_with_ticket(), handler, &args);
         let (res, tokens) = runner.run().await;
         assert!(matches!(res, Err(Error::Application(42))));
-        assert_eq!(tokens, [token]);
+        assert_eq!(tokens.len(), 2); // The handler's token and the client's ticket.
+        assert_eq!(tokens[0], token);
     }
 
     fn export_enabled(token_store: Option<PathBuf>) -> bool {
@@ -790,7 +834,6 @@ mod tests {
     fn unusable_token_not_fatal() {
         test_fixture::fixture_init();
         let args = Args::new(None, 1, 0, 1);
-        let addr = SocketAddr::from((Ipv6Addr::LOCALHOST, 443));
         let mut transport_token = Encoder::default();
         transport_token
             .encode_uint(4, Version::Version1.wire_version())
@@ -802,10 +845,10 @@ mod tests {
         h3_token.encode_vvec(&[]).encode(transport_token.as_ref());
         let token = |enc: &Encoder| Some(ResumptionToken::new(enc.as_ref().to_vec(), now()));
 
-        let client = http3::create_client(&args, addr, addr, "a", token(&h3_token)).unwrap();
+        let client = http3::create_client(&args, ADDR, ADDR, "a", token(&h3_token)).unwrap();
         assert_eq!(client.state(), Http3State::Initializing);
         let client =
-            http09::create_client(&args, addr, addr, "a", token(&transport_token)).unwrap();
+            http09::create_client(&args, ADDR, ADDR, "a", token(&transport_token)).unwrap();
         assert_eq!(*client.state(), State::Init);
     }
 }

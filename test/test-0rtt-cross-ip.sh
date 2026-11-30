@@ -38,7 +38,6 @@ if [[ ! -x "$CLIENT" ]]; then
 fi
 
 TOKEN_STORE="$(mktemp /tmp/neqo-token-store.XXXXXX)"
-echo '{}' > "$TOKEN_STORE" # An empty token store; a zero-byte file is not valid JSON.
 trap 'rm -f "$TOKEN_STORE"' EXIT
 
 # Flags common to both connections.
