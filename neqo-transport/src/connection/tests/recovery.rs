@@ -18,12 +18,12 @@ use tracing::debug;
 use super::{
     super::{Connection, ConnectionParameters, Output, State},
     AT_LEAST_PTO, DEFAULT_ADDR, DEFAULT_RTT, DEFAULT_STREAM_DATA, POST_HANDSHAKE_CWND,
-    assert_full_cwnd, connect, connect_force_idle, connect_rtt_idle, connect_with_rtt, cwnd,
-    default_client, default_server, fill_cwnd, maybe_authenticate, new_client,
-    new_client_with_qlog, new_server, send_and_receive, send_something,
+    assert_error, assert_full_cwnd, connect, connect_force_idle, connect_rtt_idle,
+    connect_with_rtt, cwnd, default_client, default_server, fill_cwnd, maybe_authenticate,
+    new_client, new_client_with_qlog, new_server, send_and_receive, send_something,
 };
 use crate::{
-    CloseReason, Error, Pmtud, Stats, StreamType,
+    CloseReason, Error, Pmtud, PtoStopReason, StreamType,
     connection::{test_internal::FrameWriter, tests::cwnd_min},
     frame::FrameType,
     packet,
@@ -70,6 +70,33 @@ fn pto_works_basic() {
     let stream_before = server.stats().frame_rx.stream;
     server.process_input(out.dgram().unwrap(), now);
     assert_eq!(server.stats().frame_rx.stream, stream_before + 2);
+}
+
+#[test]
+fn pto_stop_reason_ack() {
+    let mut client = default_client();
+    let mut server = default_server();
+    let mut now = connect_rtt_idle(&mut client, &mut server, DEFAULT_RTT);
+
+    // Drop the original packet so that the PTO probe is sent.
+    drop(send_something(&mut client, now));
+
+    now += client.process_output(now).callback();
+    let pto = client.process_output(now).dgram().expect("PTO probe");
+    assert!(
+        client
+            .stats()
+            .pto_stops
+            .iter()
+            .all(|s| s[PtoStopReason::Ack] == 0)
+    );
+
+    let ack = server
+        .process(Some(pto), now)
+        .dgram()
+        .expect("server should acknowledge the PTO probe");
+    client.process_input(ack, now);
+    assert_eq!(client.stats().pto_stops[0][PtoStopReason::Ack], 1);
 }
 
 #[test]
@@ -342,8 +369,7 @@ fn pto_handshake_complete() {
     let cb = client.process_output(now).callback();
     assert_eq!(cb, pto);
 
-    let mut pto_counts = [0; Stats::MAX_PTO_COUNTS];
-    assert_eq!(client.stats.borrow().pto_counts, pto_counts);
+    assert_eq!(client.loss_recovery.pto_count(), 0);
 
     // Wait for PTO to expire and resend a handshake packet.
     // Wait long enough that the 1-RTT PTO also fires.
@@ -355,8 +381,7 @@ fn pto_handshake_complete() {
     let ping = client.process_output(now).dgram();
     assert_eq!(ping.as_ref().unwrap()[0] & 0x80, 0);
 
-    pto_counts[0] = 1;
-    assert_eq!(client.stats.borrow().pto_counts, pto_counts);
+    assert_eq!(client.loss_recovery.pto_count(), 1);
 
     // PTO has been doubled.
     let pto = 2 * pto;
@@ -386,9 +411,7 @@ fn pto_handshake_complete() {
 
     // Not one but two PTOs in a row, thus resetting first bit and increasing
     // second bit.
-    pto_counts[0] = 0;
-    pto_counts[1] = 1;
-    assert_eq!(client.stats.borrow().pto_counts, pto_counts);
+    assert_eq!(client.loss_recovery.pto_count(), 2);
 
     now += HALF_RTT;
     // Now let the server have pkt1 and expect an immediate Handshake ACK.
@@ -427,6 +450,10 @@ fn pto_handshake_complete() {
     // Let the client receive the ACK.
     // The client now waits in order to delay its ACK of the HANDSHAKE_DONE.
     let _retransmissions = client.process(ack, now);
+    assert_eq!(client.loss_recovery.pto_count(), 0);
+    let stops = client.stats().pto_stops;
+    assert_eq!(stops[1][PtoStopReason::Ack], 1);
+    assert_eq!(stops[0][PtoStopReason::Ack], 0);
     let cb = client.process_output(now).callback();
     // The default ack delay is the RTT divided by the default ACK ratio of 4.
     let expected_ack_delay = HALF_RTT * 2 / 4;
@@ -567,8 +594,7 @@ fn handshake_ack_pto() {
     let delay = client.process_output(now).callback();
     assert_eq!(delay, RTT * 3);
 
-    let mut pto_counts = [0; Stats::MAX_PTO_COUNTS];
-    assert_eq!(client.stats.borrow().pto_counts, pto_counts);
+    assert_eq!(client.loss_recovery.pto_count(), 0);
 
     // Wait for the PTO and ensure that the client generates a packet.
     now += delay;
@@ -580,8 +606,7 @@ fn handshake_ack_pto() {
     server.process_input(c3.unwrap(), now);
     assert_eq!(server.stats().frame_rx.ping, ping_before + 1);
 
-    pto_counts[0] = 1;
-    assert_eq!(client.stats.borrow().pto_counts, pto_counts);
+    assert_eq!(client.loss_recovery.pto_count(), 1);
 
     // Now complete the handshake as cheaply as possible.
     let dgram = server.process_output(now).dgram();
@@ -594,7 +619,7 @@ fn handshake_ack_pto() {
     client.process_input(dgram.unwrap(), now);
     assert_eq!(*client.state(), State::Confirmed);
 
-    assert_eq!(client.stats.borrow().pto_counts, pto_counts);
+    assert_eq!(client.loss_recovery.pto_count(), 0);
 }
 
 #[test]
@@ -1021,7 +1046,7 @@ fn ack_for_unsent() {
         .unwrap();
 
     // Now deliver the packet with the spoofed ACK frame
-    client.process_input(spoofed, now());
+    let close = client.process(Some(spoofed), now()).dgram();
     assert!(matches!(
         client.state(),
         State::Closing {
@@ -1029,6 +1054,11 @@ fn ack_for_unsent() {
             ..
         }
     ));
+    server.process_input(close.unwrap(), now());
+    assert_error(
+        &server,
+        &CloseReason::Transport(Error::Peer(Error::ProtocolViolation.code())),
+    );
 }
 
 /// Test that PTO fires for Handshake space even when no Handshake packets have been sent.

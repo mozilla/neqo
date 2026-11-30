@@ -24,11 +24,11 @@ pub use token::{StreamRecoveryToken, Token, Tokens};
 use tracing::{debug, info, trace, warn};
 
 use crate::{
-    ecn, packet,
+    CloseReason, ecn, packet,
     path::{Path, PathRef},
     qlog,
     rtt::{RttEstimate, RttSource},
-    stats::{Stats, StatsCell},
+    stats::{PtoStopReason, Stats, StatsCell},
     tracking::{PacketNumberSpace, PacketNumberSpaceSet},
 };
 
@@ -125,6 +125,11 @@ impl SendProfile {
     #[must_use]
     pub const fn full_mtu(&self) -> bool {
         self.full_mtu
+    }
+
+    /// Lower the limit, even below the one for ACK-only packets.
+    pub(crate) fn cap(&mut self, limit: usize) {
+        self.limit = min(self.limit, limit);
     }
 }
 
@@ -472,10 +477,6 @@ impl PtoState {
         self.count
     }
 
-    pub fn count_pto(&self, stats: &mut Stats) {
-        stats.add_pto_count(self.count);
-    }
-
     /// Generate a sending profile, indicating what space it should be from.
     /// This takes a packet from the supply if one remains, or returns `None`.
     pub fn send_profile(&mut self, mtu: usize) -> Option<SendProfile> {
@@ -726,10 +727,7 @@ impl Loss {
             &mut self.stats.borrow_mut(),
         );
 
-        if self.pto_state.is_some() {
-            qlog::loss_timer_cancelled(&mut self.qlog, now);
-        }
-        self.pto_state = None;
+        self.reset_pto(now, PtoStopReason::Ack);
 
         (acked_packets, lost)
     }
@@ -737,10 +735,7 @@ impl Loss {
     /// When receiving a retry, get all the sent packets so that they can be flushed.
     /// We also need to pretend that they never happened for the purposes of congestion control.
     pub fn retry(&mut self, primary_path: &PathRef, now: Instant) -> Vec<sent::Packet> {
-        if self.pto_state.is_some() {
-            qlog::loss_timer_cancelled(&mut self.qlog, now);
-        }
-        self.pto_state = None;
+        self.reset_pto(now, PtoStopReason::Discarded);
         let mut dropped = self
             .spaces
             .iter_mut()
@@ -787,13 +782,24 @@ impl Loss {
         // We just made progress, so discard PTO count.
         // The spec says that clients should not do this until confirming that
         // the server has completed address validation, but ignore that.
-        if self.pto_state.is_some() {
-            qlog::loss_timer_cancelled(&mut self.qlog, now);
-        }
-        self.pto_state = None;
+        self.reset_pto(now, PtoStopReason::Discarded);
 
         if space == PacketNumberSpace::Handshake {
             self.confirm(path.rtt(), now);
+        }
+    }
+
+    /// Updates the PTO stats after a connection close event.
+    pub(crate) fn on_connection_close(&self, reason: &CloseReason) {
+        if let Some(pto) = &self.pto_state {
+            let stop = match reason {
+                CloseReason::Transport(crate::Error::IdleTimeout) => PtoStopReason::IdleTimeout,
+                CloseReason::Transport(crate::Error::TooManyPtos) => PtoStopReason::TooManyPtos,
+                CloseReason::Application(_) | CloseReason::Transport(_) => {
+                    PtoStopReason::CloseOther
+                }
+            };
+            self.stats.borrow_mut().add_pto_stop(stop, pto.count());
         }
     }
 
@@ -858,7 +864,7 @@ impl Loss {
         let pto_count = pto_state.map_or(0, |p| u32::try_from(p.count).unwrap_or(0));
         rtt.pto(confirmed)
             .checked_mul(u32::from(fast_pto) << min(pto_count, u32::BITS - u8::BITS))
-            .map_or(Duration::from_secs(3600), |p| p / u32::from(FAST_PTO_SCALE))
+            .map_or(Duration::from_hours(1), |p| p / u32::from(FAST_PTO_SCALE))
     }
 
     /// Get the current PTO period for the given packet number space.
@@ -914,7 +920,6 @@ impl Loss {
         }
 
         if let Some(st) = &mut self.pto_state {
-            st.count_pto(&mut self.stats.borrow_mut());
             qlog::metrics_updated(&mut self.qlog, [qlog::Metric::PtoCount(st.count())], now);
         }
         let pto = self.pto_period(rtt);
@@ -932,6 +937,10 @@ impl Loss {
         lost: &mut Vec<sent::Packet>,
         has_handshake_keys: bool,
     ) {
+        // As in `next_timeout`, which does not arm the timer then (RFC 9002, Section 6.2.2.1).
+        if !primary_path.borrow().pto_possible() {
+            return;
+        }
         let mut pto_space = None;
         // The spaces in which we will allow probing.
         let mut allow_probes = PacketNumberSpaceSet::default();
@@ -989,6 +998,14 @@ impl Loss {
         }
     }
 
+    /// Resets the pto state and updates the pto stats.
+    fn reset_pto(&mut self, now: Instant, reason: PtoStopReason) {
+        if let Some(pto) = self.pto_state.take() {
+            qlog::loss_timer_cancelled(&mut self.qlog, now);
+            self.stats.borrow_mut().add_pto_stop(reason, pto.count());
+        }
+    }
+
     pub fn timeout(
         &mut self,
         primary_path: &PathRef,
@@ -1034,15 +1051,17 @@ impl Loss {
 
     /// Check how packets should be sent, based on whether there is a PTO,
     /// what the current congestion window is, and what the pacer says.
-    #[expect(clippy::option_if_let_else, reason = "Alternative is less readable.")]
     pub fn send_profile(&mut self, path: &Path, now: Instant) -> SendProfile {
         trace!("[{self}] get send profile {now:?}");
         let sender = path.sender();
         let mtu = path.plpmtu();
-        if let Some(profile) = self
-            .pto_state
-            .as_mut()
-            .and_then(|pto| pto.send_profile(mtu))
+        // Probes count against the anti-amplification limit (RFC 9002, Section 6.2.2.1).
+        let pto_possible = path.pto_possible();
+        if pto_possible
+            && let Some(profile) = self
+                .pto_state
+                .as_mut()
+                .and_then(|pto| pto.send_profile(mtu))
         {
             profile
         } else {
@@ -1057,7 +1076,7 @@ impl Loss {
                 } else {
                     SendProfile::new_limited(mtu, mtu)
                 }
-            } else if sender.recovery_packet() {
+            } else if sender.recovery_packet() && pto_possible {
                 // After entering recovery, allow a packet to be sent immediately.
                 // This uses the PTO machinery, probing in all spaces. This will
                 // result in a PING being sent in every active space.
@@ -1080,7 +1099,7 @@ impl Display for Loss {
 #[allow(
     clippy::allow_attributes,
     clippy::single_range_in_vec_init,
-    reason = "TODO: false positive in clippy 1.98-nightly; re-check when bumping MSRV"
+    reason = "Single-range ACK lists are intended."
 )]
 mod tests {
     use std::{
@@ -1175,7 +1194,6 @@ mod tests {
                 &ConnectionParameters::default(),
                 Qlog::default(),
                 now(),
-                &mut stats.borrow_mut(),
             );
             path.make_permanent(
                 None,
@@ -1356,13 +1374,19 @@ mod tests {
         lr
     }
 
-    // The ack delay is removed from any RTT estimate.
+    // The ack delay is removed from the smoothed RTT and RTTVAR, but not from the latest RTT.
     #[test]
     fn ack_delay_adjusted() {
         let mut lr = setup_lr(2);
         ack(&mut lr, 1, TEST_RTT + ACK_DELAY);
         // RTT stays the same, but the RTTVAR is adjusted downwards.
-        assert_rtts(&lr, TEST_RTT, TEST_RTT, TEST_RTTVAR * 3 / 4, TEST_RTT);
+        assert_rtts(
+            &lr,
+            TEST_RTT + ACK_DELAY,
+            TEST_RTT,
+            TEST_RTTVAR * 3 / 4,
+            TEST_RTT,
+        );
         assert_no_sent_times(&lr);
     }
 
