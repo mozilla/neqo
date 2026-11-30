@@ -584,20 +584,25 @@ fn version_negotiation_empty_available_versions() {
     );
 }
 
+fn server_without_version_information(params: ConnectionParameters) -> Connection {
+    let server = new_server(params);
+    server
+        .tps
+        .borrow_mut()
+        .local_mut()
+        .remove(VersionInformation);
+    server
+}
+
 /// A client that reacted to a Version Negotiation packet closes the connection
 /// if the server's Version Information is missing, even for version 1.
 #[test]
 fn version_negotiation_missing_version_information() {
     let mut client =
         new_client(ConnectionParameters::default().versions(Version::Version2, Version::all()));
-    let mut server = new_server(
+    let mut server = server_without_version_information(
         ConnectionParameters::default().versions(Version::Version1, vec![Version::Version1]),
     );
-    server
-        .tps
-        .borrow_mut()
-        .local_mut()
-        .remove(VersionInformation);
 
     vn_to_client(&mut client, &[Version::Version1]);
     connect_fail(
@@ -609,15 +614,27 @@ fn version_negotiation_missing_version_information() {
 
     // Without Version Negotiation, version 1 does not need Version Information.
     let mut client = default_client();
-    let mut server = new_server(
+    let mut server = server_without_version_information(
         ConnectionParameters::default().versions(Version::Version1, vec![Version::Version1]),
     );
-    server
-        .tps
-        .borrow_mut()
-        .local_mut()
-        .remove(VersionInformation);
     connect(&mut client, &mut server);
+}
+
+/// RFC 9369, Section 4: a client closes the connection if the server's Version Information
+/// is missing for QUIC version 2.
+#[test]
+fn version2_missing_version_information() {
+    let just_v2 =
+        ConnectionParameters::default().versions(Version::Version2, vec![Version::Version2]);
+    let mut client = new_client(just_v2.clone());
+    let mut server = server_without_version_information(just_v2);
+
+    connect_fail(
+        &mut client,
+        &mut server,
+        Error::VersionNegotiation,
+        Error::Peer(Error::VersionNegotiation.code()),
+    );
 }
 
 /// A client that reacted to a Version Negotiation packet closes the connection
