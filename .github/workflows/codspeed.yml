@@ -157,7 +157,7 @@ jobs:
         uses: $/.github/actions/huge-page-text
 
       - name: Run bench & upload results
-        uses: CodSpeedHQ/action@af75f77f17a054769abefaa42fe8dc2975469b5f # v5.6.3
+        uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c # v5.8.0
         env:
           PRELOAD: ${{ steps.huge-page-text.outputs.preload }}
         with:
@@ -319,7 +319,7 @@ jobs:
           } > "$GITHUB_WORKSPACE/codspeed.yml"
 
       - name: Run benchmark
-        uses: CodSpeedHQ/action@af75f77f17a054769abefaa42fe8dc2975469b5f # v5.6.3
+        uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c # v5.8.0
         with:
           mode: walltime
           working-directory: ${{ github.workspace }}
