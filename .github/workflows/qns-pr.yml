@@ -19,7 +19,7 @@ env:
   # renovate: depName=https://github.com/quic-interop/quic-interop-runner datasource=git-refs branch=master
   RUNNER_REF: 6eefc1cd8ee7bf00a31ea902ffbfd420a6b83c2a
   # renovate: depName=https://github.com/lxin/quic datasource=git-refs branch=main
-  LINUXQUIC_REF: d11434a9cf158454d410ee37be32d6c93b8667d5
+  LINUXQUIC_REF: d61983affdab43e5e3ac8e0aa925352465a92aea
 
 jobs:
   docker-image:
