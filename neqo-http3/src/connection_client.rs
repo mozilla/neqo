@@ -456,10 +456,8 @@ impl Http3Client {
         if self.base_handler.state() != &Http3State::Initializing {
             return Err(Error::InvalidState);
         }
-        let Some((settings_slice, transport_token)) = Self::decode_resumption_token(token.as_ref())
-        else {
-            return Err(Error::InvalidResumptionToken);
-        };
+        let (settings_slice, transport_token) =
+            Self::decode_resumption_token(token.as_ref()).ok_or(Error::InvalidResumptionToken)?;
         trace!("[{self}]   settings {}", HexWithLen::new(settings_slice));
         let mut dec_settings = Decoder::from(settings_slice);
         let mut settings = HSettings::default();

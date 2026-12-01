@@ -427,14 +427,17 @@ impl Crypto {
         if let Agent::Client(ref mut c) = self.tls {
             c.resumption_token().as_ref().map(|t| {
                 trace!("TLS token {t:?}");
+                let mut enc_tps = Encoder::default();
+                tps.encode(&mut enc_tps);
                 let mut enc = Encoder::default();
-                enc.encode_uint(4, version.wire_version());
-                enc.encode_varint(rtt);
-                enc.encode_vvec_with(|enc_inner| {
-                    tps.encode(enc_inner);
-                });
-                enc.encode_vvec(new_token.unwrap_or(&[]));
-                enc.encode(t.as_ref());
+                ResumptionTokenFields {
+                    version: version.wire_version(),
+                    rtt,
+                    tps: enc_tps.as_ref(),
+                    new_token: new_token.unwrap_or(&[]),
+                    tls_token: t.as_ref(),
+                }
+                .encode(&mut enc);
                 let token = t.clone_with_bytes(enc.into());
                 debug!("resumption token {token:?}");
                 token
@@ -502,7 +505,7 @@ impl Display for Crypto {
     }
 }
 
-/// The fields of a resumption token, as encoded by [`Crypto::create_resumption_token`].
+/// The fields of a resumption token.
 pub struct ResumptionTokenFields<'a> {
     pub version: version::Wire,
     pub rtt: u64,
@@ -512,6 +515,14 @@ pub struct ResumptionTokenFields<'a> {
 }
 
 impl<'a> ResumptionTokenFields<'a> {
+    pub fn encode<B: Buffer>(&self, enc: &mut Encoder<B>) {
+        enc.encode_uint(4, self.version)
+            .encode_varint(self.rtt)
+            .encode_vvec(self.tps)
+            .encode_vvec(self.new_token)
+            .encode(self.tls_token);
+    }
+
     pub fn decode(token: &'a [u8]) -> Option<Self> {
         let mut dec = Decoder::from(token);
         Some(Self {
