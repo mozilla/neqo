@@ -27,7 +27,7 @@ jobs:
             mozilla/neqo
         env:
           # renovate: depName=renovate/renovate datasource=docker
-          RENOVATE_IMAGE: renovate/renovate:44.199.2@sha256:0538f498be1b074e2434f8449cab7b2be30f8c0d0baf3b72814010f19db5bcfb
+          RENOVATE_IMAGE: renovate/renovate:45.6.3@sha256:5fc81aa3ac018cff72be46a3f98f627bc21ab5b7c6aed7b3fe120597d3925aff
           RENOVATE_TOKEN: ${{ secrets.RENOVATE }} # zizmor: ignore[secrets-outside-env]
           RENOVATE_ALLOWED_COMMANDS: '["^sed -i ''s[|]/OpenBSD/[0-9]+[.][0-9]+/[|]/OpenBSD/[0-9]+[.][0-9]+/[|]g'' [.]github/actions/check-vm/action[.]yml$", "^sed -i ''s[|]/usr/local/llvm[0-9]+/[|]/usr/local/llvm[0-9]+/[|]g'' [.]github/actions/check-vm/action[.]yml$"]'
           RENOVATE_USER_AGENT: "Renovate/{{renovateVersion}} (mozilla/neqo)" # cdn.openbsd.org 403s the default UA
