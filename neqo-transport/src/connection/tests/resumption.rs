@@ -382,9 +382,9 @@ fn tls_resumption_token() {
     let mut agent = Client::new(DEFAULT_SERVER_NAME, false).unwrap();
     agent.enable_resumption(tls_token).unwrap();
 
-    let framing = &token[..token.len() - tls_token.len()];
-    assert_eq!(Connection::tls_resumption_token(framing), Some(&[][..]));
-    for len in 0..framing.len() {
+    let prefix = &token[..token.len() - tls_token.len()];
+    assert_eq!(Connection::tls_resumption_token(prefix), Some(&[][..]));
+    for len in 0..prefix.len() {
         assert_eq!(Connection::tls_resumption_token(&token[..len]), None);
     }
 }
