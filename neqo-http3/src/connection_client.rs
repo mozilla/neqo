@@ -22,7 +22,8 @@ use neqo_common::{
 use neqo_qpack::Stats as QpackStats;
 use neqo_transport::{
     AppError, Connection, ConnectionEvent, ConnectionId, ConnectionIdGenerator, Output,
-    OutputBatch, Stats as TransportStats, StreamId, StreamType, Version, ZeroRttState,
+    OutputBatch, ResumptionTokenFields as TransportResumptionTokenFields, Stats as TransportStats,
+    StreamId, StreamType, Version, ZeroRttState,
 };
 use nss::{AuthenticationStatus, ResumptionToken, SecretAgentInfo, cert::CertificateInfo};
 use tracing::{debug, info, trace, warn};
@@ -293,6 +294,31 @@ impl Display for Http3Client {
     }
 }
 
+/// The fields of an HTTP/3 resumption token.
+pub struct ResumptionTokenFields<'a> {
+    settings: &'a [u8],
+    transport: &'a [u8],
+}
+
+impl<'a> ResumptionTokenFields<'a> {
+    /// Decodes a token from [`Http3ClientEvent::ResumptionToken`], or returns `None` if it is
+    /// malformed.
+    #[must_use]
+    pub fn decode(token: &'a [u8]) -> Option<Self> {
+        let mut dec = Decoder::from(token);
+        Some(Self {
+            settings: dec.decode_vvec()?,
+            transport: dec.decode_remainder(),
+        })
+    }
+
+    /// The TLS resumption token, or `None` if the transport resumption token is malformed.
+    #[must_use]
+    pub fn tls_token(&self) -> Option<&'a [u8]> {
+        TransportResumptionTokenFields::decode(self.transport).map(|f| f.tls_token())
+    }
+}
+
 impl Http3Client {
     /// # Errors
     ///
@@ -424,21 +450,6 @@ impl Http3Client {
         })
     }
 
-    /// Splits a resumption token into its SETTINGS and transport resumption token.
-    fn decode_resumption_token(token: &[u8]) -> Option<(&[u8], &[u8])> {
-        let mut dec = Decoder::from(token);
-        let settings = dec.decode_vvec()?;
-        Some((settings, dec.decode_remainder()))
-    }
-
-    /// Returns the TLS resumption token inside a token from
-    /// [`Http3ClientEvent::ResumptionToken`], or `None` if the token is malformed.
-    #[must_use]
-    pub fn tls_resumption_token(token: &[u8]) -> Option<&[u8]> {
-        let (_, transport_token) = Self::decode_resumption_token(token)?;
-        Connection::tls_resumption_token(transport_token)
-    }
-
     /// This may be call if an application has a resumption token. This must be called before
     /// connection starts.
     ///
@@ -456,17 +467,17 @@ impl Http3Client {
         if self.base_handler.state() != &Http3State::Initializing {
             return Err(Error::InvalidState);
         }
-        let (settings_slice, transport_token) =
-            Self::decode_resumption_token(token.as_ref()).ok_or(Error::InvalidResumptionToken)?;
-        trace!("[{self}]   settings {}", HexWithLen::new(settings_slice));
-        let mut dec_settings = Decoder::from(settings_slice);
+        let fields =
+            ResumptionTokenFields::decode(token.as_ref()).ok_or(Error::InvalidResumptionToken)?;
+        trace!("[{self}]   settings {}", HexWithLen::new(fields.settings));
+        let mut dec_settings = Decoder::from(fields.settings);
         let mut settings = HSettings::default();
         Error::map_error(
             settings.decode_frame_contents(&mut dec_settings),
             Error::InvalidResumptionToken,
         )?;
-        trace!("[{self}]   Transport token [{}]", transport_token.len());
-        self.conn.enable_resumption(now, transport_token)?;
+        trace!("[{self}]   Transport token [{}]", fields.transport.len());
+        self.conn.enable_resumption(now, fields.transport)?;
         if self.conn.state().closed() {
             let state = self.conn.state().clone();
             let res = self
@@ -1193,7 +1204,7 @@ mod tests {
         INITIAL_LOCAL_MAX_STREAM_DATA, MIN_INITIAL_PACKET_SIZE, Output, State, StreamDataLimit,
         StreamId, StreamType, Version,
     };
-    use nss::{AllowZeroRtt, AntiReplay, ResumptionToken};
+    use nss::{AllowZeroRtt, AntiReplay, Client, ResumptionToken};
     use test_fixture::{
         CountingConnectionIdGenerator, DEFAULT_ADDR, DEFAULT_ALPN_H3, DEFAULT_KEYS,
         DEFAULT_SERVER_NAME, anti_replay, default_server_h3, fixture_init, new_server, now,
@@ -1202,7 +1213,7 @@ mod tests {
 
     use super::{
         AuthenticationStatus, Connection, Error, HSettings, Header, Http3Client, Http3ClientEvent,
-        Http3Parameters, Http3State, Rc, RefCell,
+        Http3Parameters, Http3State, Rc, RefCell, ResumptionTokenFields,
     };
     use crate::{
         Http3Server, Priority, RecvStream as _,
@@ -3993,13 +4004,14 @@ mod tests {
         let token = exchange_token(&mut client, &mut server.conn);
         let token = token.as_ref();
 
-        let (_, transport_token) = Http3Client::decode_resumption_token(token).unwrap();
-        let tls_token = Connection::tls_resumption_token(transport_token).unwrap();
-        assert!(!tls_token.is_empty());
-        assert_eq!(Http3Client::tls_resumption_token(token), Some(tls_token));
+        let fields = ResumptionTokenFields::decode(token).unwrap();
+        let tls_token = fields.tls_token().unwrap();
+        assert!(token.ends_with(tls_token));
+        let mut agent = Client::new(DEFAULT_SERVER_NAME, false).unwrap();
+        agent.enable_resumption(tls_token).unwrap();
 
-        for len in 0..token.len() - transport_token.len() {
-            assert_eq!(Http3Client::tls_resumption_token(&token[..len]), None);
+        for len in 0..token.len() - fields.transport.len() {
+            assert!(ResumptionTokenFields::decode(&token[..len]).is_none());
         }
     }
 

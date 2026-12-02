@@ -168,7 +168,7 @@ use buffered_send_stream::BufferedStream;
 pub use client_events::{ConnectUdpEvent, Http3ClientEvent, WebTransportEvent};
 pub use conn_params::Http3Parameters;
 pub use connection::{Http3State, MAX_ANTICIPATED_INCOMING_STREAMS, SessionAcceptAction};
-pub use connection_client::Http3Client;
+pub use connection_client::{Http3Client, ResumptionTokenFields};
 use frames::HFrame;
 pub use headers_checks::{
     connect_authority_valid, request_authority_valid, request_path_valid, request_scheme_valid,

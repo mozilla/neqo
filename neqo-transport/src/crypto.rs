@@ -21,7 +21,7 @@ use std::{
     mem,
     ops::Range,
     rc::Rc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use enum_map::{Enum as _, EnumMap};
@@ -507,15 +507,15 @@ impl Display for Crypto {
 
 /// The fields of a resumption token.
 pub struct ResumptionTokenFields<'a> {
-    pub version: version::Wire,
-    pub rtt: u64,
-    pub tps: &'a [u8],
-    pub new_token: &'a [u8],
-    pub tls_token: &'a [u8],
+    version: version::Wire,
+    rtt: u64,
+    tps: &'a [u8],
+    new_token: &'a [u8],
+    tls_token: &'a [u8],
 }
 
 impl<'a> ResumptionTokenFields<'a> {
-    pub fn encode<B: Buffer>(&self, enc: &mut Encoder<B>) {
+    pub(crate) fn encode<B: Buffer>(&self, enc: &mut Encoder<B>) {
         enc.encode_uint(4, self.version)
             .encode_varint(self.rtt)
             .encode_vvec(self.tps)
@@ -523,6 +523,9 @@ impl<'a> ResumptionTokenFields<'a> {
             .encode(self.tls_token);
     }
 
+    /// Decodes a token from [`ConnectionEvent::ResumptionToken`](crate::ConnectionEvent::ResumptionToken),
+    /// or returns `None` if it is malformed.
+    #[must_use]
     pub fn decode(token: &'a [u8]) -> Option<Self> {
         let mut dec = Decoder::from(token);
         Some(Self {
@@ -532,6 +535,28 @@ impl<'a> ResumptionTokenFields<'a> {
             new_token: dec.decode_vvec()?,
             tls_token: dec.decode_remainder(),
         })
+    }
+
+    pub(crate) fn version(&self) -> Res<Version> {
+        Version::try_from(self.version)
+    }
+
+    pub(crate) const fn rtt(&self) -> Duration {
+        Duration::from_millis(self.rtt)
+    }
+
+    pub(crate) const fn tps(&self) -> &'a [u8] {
+        self.tps
+    }
+
+    pub(crate) const fn new_token(&self) -> &'a [u8] {
+        self.new_token
+    }
+
+    /// The TLS resumption token.
+    #[must_use]
+    pub const fn tls_token(&self) -> &'a [u8] {
+        self.tls_token
     }
 }
 
