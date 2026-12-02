@@ -138,6 +138,12 @@ impl ConnectionEvents {
             .push_unique(ConnectionEvent::SendStreamWritable { stream_id });
     }
 
+    /// [`Self::send_stream_writable`] for a newly opened stream, which has no event queued yet.
+    pub fn new_send_stream_writable(&self, stream_id: StreamId) {
+        self.events
+            .push_new(ConnectionEvent::SendStreamWritable { stream_id });
+    }
+
     pub fn send_stream_stop_sending(&self, stream_id: StreamId, app_error: AppError) {
         // If stopped, no longer writable.
         self.events.remove_matching(|evt| matches!(evt, ConnectionEvent::SendStreamWritable { stream_id: x } if *x == stream_id));
