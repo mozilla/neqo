@@ -765,7 +765,7 @@ impl SendStream {
             writable_event_low_watermark: NonZeroUsize::MIN,
         };
         if ss.avail() > 0 {
-            ss.conn_events.send_stream_writable(stream_id);
+            ss.conn_events.new_send_stream_writable(stream_id);
         }
         ss
     }
