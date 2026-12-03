@@ -20,6 +20,7 @@ use crate::{
     events::ConnectionEvent,
     frame::{Frame, FrameType},
     packet,
+    recovery::StreamRecoveryToken,
     send_stream::{self, OrderGroup},
     streams::SendOrder,
     tparams::{TransportParameter, TransportParameterId::*},
@@ -60,9 +61,19 @@ fn peer_stream_gap_notifications() {
                 client.recv_stream_stats(StreamId::new(35)),
                 Err(Error::InvalidStreamId)
             ));
-            client
-                .set_stream_max_data(ids[0], 2 * to_u64(INITIAL_LOCAL_MAX_STREAM_DATA))
-                .unwrap();
+            let max_data = 2 * to_u64(INITIAL_LOCAL_MAX_STREAM_DATA);
+            client.set_stream_max_data(ids[0], max_data).unwrap();
+            // Lose the window update while this stream is still only implicitly open.
+            let sent = client.stats().frame_tx.max_stream_data;
+            assert!(client.process_output(now()).dgram().is_some());
+            assert_eq!(client.stats().frame_tx.max_stream_data, sent + 1);
+            client.streams.lost(&StreamRecoveryToken::MaxStreamData {
+                stream_id: ids[0],
+                max_data,
+            });
+            let retry = client.process_output(now()).dgram().unwrap();
+            assert_eq!(client.stats().frame_tx.max_stream_data, sent + 2);
+            server.process_input(retry, now());
             client.stream_keep_alive(ids[0], true).unwrap();
             assert!(client.next_event().is_none());
             server.stream_send(ids[0], b"y").unwrap();
