@@ -69,6 +69,7 @@ pub use self::{
             MAX_DATAGRAM_FRAME_SIZE, MAX_LOCAL_MAX_STREAM_DATA, StreamDataLimit,
         },
     },
+    crypto::ResumptionTokenFields,
     datagram_queue::{DatagramId, DatagramQueueCapacity, DatagramQueueOutcome, DroppedDatagrams},
     events::{ConnectionEvent, ConnectionEvents},
     frame::CloseError,

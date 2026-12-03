@@ -21,11 +21,11 @@ use std::{
     mem,
     ops::Range,
     rc::Rc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use enum_map::{Enum as _, EnumMap};
-use neqo_common::{Buffer, Encoder, Role, hex::Hex, to_u64};
+use neqo_common::{Buffer, Decoder, Encoder, Role, hex::Hex, to_u64};
 pub use nss::Epoch;
 use nss::{
     Agent, AntiReplay, Cipher, Error as CryptoError, HandshakeState, Mode, PrivateKey, PublicKey,
@@ -48,7 +48,7 @@ use crate::{
     stats::FrameStats,
     tparams::{TpZeroRttChecker, TransportParameters, TransportParametersHandler},
     tracking::PacketNumberSpace,
-    version::Version,
+    version::{self, Version},
 };
 
 /// The number of invocations remaining on a write cipher before we try
@@ -427,14 +427,17 @@ impl Crypto {
         if let Agent::Client(ref mut c) = self.tls {
             c.resumption_token().as_ref().map(|t| {
                 trace!("TLS token {t:?}");
+                let mut enc_tps = Encoder::default();
+                tps.encode(&mut enc_tps);
                 let mut enc = Encoder::default();
-                enc.encode_uint(4, version.wire_version());
-                enc.encode_varint(rtt);
-                enc.encode_vvec_with(|enc_inner| {
-                    tps.encode(enc_inner);
-                });
-                enc.encode_vvec(new_token.unwrap_or(&[]));
-                enc.encode(t.as_ref());
+                ResumptionTokenFields {
+                    version: version.wire_version(),
+                    rtt,
+                    tps: enc_tps.as_ref(),
+                    new_token: new_token.unwrap_or(&[]),
+                    tls_token: t.as_ref(),
+                }
+                .encode(&mut enc);
                 let token = t.clone_with_bytes(enc.into());
                 debug!("resumption token {token:?}");
                 token
@@ -499,6 +502,61 @@ impl Crypto {
 impl Display for Crypto {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         write!(f, "Crypto")
+    }
+}
+
+/// The fields of a resumption token.
+pub struct ResumptionTokenFields<'a> {
+    version: version::Wire,
+    rtt: u64,
+    tps: &'a [u8],
+    new_token: &'a [u8],
+    tls_token: &'a [u8],
+}
+
+impl<'a> ResumptionTokenFields<'a> {
+    pub(crate) fn encode<B: Buffer>(&self, enc: &mut Encoder<B>) {
+        enc.encode_uint(4, self.version)
+            .encode_varint(self.rtt)
+            .encode_vvec(self.tps)
+            .encode_vvec(self.new_token)
+            .encode(self.tls_token);
+    }
+
+    /// Decodes a token from [`ConnectionEvent::ResumptionToken`](crate::ConnectionEvent::ResumptionToken),
+    /// or returns `None` if it is malformed.
+    #[must_use]
+    pub fn decode(token: &'a [u8]) -> Option<Self> {
+        let mut dec = Decoder::from(token);
+        Some(Self {
+            version: dec.decode_uint()?,
+            rtt: dec.decode_varint()?,
+            tps: dec.decode_vvec()?,
+            new_token: dec.decode_vvec()?,
+            tls_token: dec.decode_remainder(),
+        })
+    }
+
+    pub(crate) fn version(&self) -> Res<Version> {
+        Version::try_from(self.version)
+    }
+
+    pub(crate) const fn rtt(&self) -> Duration {
+        Duration::from_millis(self.rtt)
+    }
+
+    pub(crate) const fn tps(&self) -> &'a [u8] {
+        self.tps
+    }
+
+    pub(crate) const fn new_token(&self) -> &'a [u8] {
+        self.new_token
+    }
+
+    /// The TLS resumption token.
+    #[must_use]
+    pub const fn tls_token(&self) -> &'a [u8] {
+        self.tls_token
     }
 }
 

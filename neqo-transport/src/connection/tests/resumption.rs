@@ -7,9 +7,9 @@
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use neqo_common::{Datagram, Decoder, Role, event::Provider as _};
-use nss::AuthenticationStatus;
+use nss::{AuthenticationStatus, Client};
 use test_fixture::{
-    assertions,
+    DEFAULT_SERVER_NAME, assertions,
     header_protection::{decode_initial_header, rewrite_initial},
     now, split_datagram,
 };
@@ -19,8 +19,8 @@ use super::{
     get_tokens, maybe_authenticate, new_client, resumed_server, send_something, v1_only,
 };
 use crate::{
-    Connection, ConnectionParameters, DEFAULT_INITIAL_RTT, Error, MIN_INITIAL_PACKET_SIZE, State,
-    StreamType, Version,
+    Connection, ConnectionParameters, DEFAULT_INITIAL_RTT, Error, MIN_INITIAL_PACKET_SIZE,
+    ResumptionTokenFields, State, StreamType, Version,
     addr_valid::{AddressValidation, ValidateAddress},
     events::ConnectionEvent,
     frame::FrameType,
@@ -367,6 +367,26 @@ fn resume_disabled_version() {
         client.enable_resumption(now(), token).unwrap_err(),
         Error::DisabledVersion
     );
+}
+
+#[test]
+fn tls_resumption_token() {
+    let mut client = default_client();
+    let mut server = default_server();
+    connect(&mut client, &mut server);
+    let token = exchange_ticket(&mut client, &mut server, now());
+    let token = token.as_ref();
+
+    let tls_token = ResumptionTokenFields::decode(token).unwrap().tls_token();
+    assert!(token.ends_with(tls_token));
+    let mut agent = Client::new(DEFAULT_SERVER_NAME, false).unwrap();
+    agent.enable_resumption(tls_token).unwrap();
+
+    let prefix = &token[..token.len() - tls_token.len()];
+    assert!(ResumptionTokenFields::decode(prefix).is_some_and(|f| f.tls_token().is_empty()));
+    for len in 0..prefix.len() {
+        assert!(ResumptionTokenFields::decode(&token[..len]).is_none());
+    }
 }
 
 /// It's not possible to resume once a packet has been sent.

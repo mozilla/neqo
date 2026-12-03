@@ -44,7 +44,7 @@ use crate::{
         ConnectionId, ConnectionIdEntry, ConnectionIdGenerator, ConnectionIdManager,
         ConnectionIdRef, ConnectionIdStore,
     },
-    crypto::{Crypto, CryptoDxState, Epoch},
+    crypto::{Crypto, CryptoDxState, Epoch, ResumptionTokenFields},
     datagram_queue::{DatagramId, DatagramQueueCapacity, DatagramQueueOutcome, DroppedDatagrams},
     ecn,
     events::{ConnectionEvent, ConnectionEvents, OutgoingDatagramOutcome},
@@ -787,35 +787,29 @@ impl Connection {
             "[{self}] resumption token {}",
             HexSnipMiddle::new(token.as_ref())
         );
-        let mut dec = Decoder::from(token.as_ref());
+        let fields =
+            ResumptionTokenFields::decode(token.as_ref()).ok_or(Error::InvalidResumptionToken)?;
 
-        let version = Version::try_from(
-            dec.decode_uint::<version::Wire>()
-                .ok_or(Error::InvalidResumptionToken)?,
-        )?;
+        let version = fields.version()?;
         trace!("[{self}]   version {version:?}");
         if !self.conn_params.get_versions().all().contains(&version) {
             return Err(Error::DisabledVersion);
         }
 
-        let rtt = Duration::from_millis(dec.decode_varint().ok_or(Error::InvalidResumptionToken)?);
+        let rtt = fields.rtt();
         trace!("[{self}]   RTT {rtt:?}");
 
-        let tp_slice = dec.decode_vvec().ok_or(Error::InvalidResumptionToken)?;
-        trace!("[{self}]   transport parameters {}", Hex::new(tp_slice));
-        let mut dec_tp = Decoder::from(tp_slice);
+        trace!("[{self}]   transport parameters {}", Hex::new(fields.tps()));
+        let mut dec_tp = Decoder::from(fields.tps());
         let tp = TransportParameters::decode(Role::Client, &mut dec_tp)
             .map_err(|_| Error::InvalidResumptionToken)?;
 
-        let init_token = dec.decode_vvec().ok_or(Error::InvalidResumptionToken)?;
-        trace!("[{self}]   Initial token {}", Hex::new(init_token));
-
-        let tok = dec.decode_remainder();
-        trace!("[{self}]   TLS token [{}]", tok.len());
+        trace!("[{self}]   Initial token {}", Hex::new(fields.new_token()));
+        trace!("[{self}]   TLS token [{}]", fields.tls_token().len());
 
         match self.crypto.tls_mut() {
             Agent::Client(c) => {
-                let res = c.enable_resumption(tok);
+                let res = c.enable_resumption(fields.tls_token());
                 if let Err(e) = res {
                     self.absorb_error::<Error>(now, Err(Error::from(e)));
                     return Ok(());
@@ -829,8 +823,8 @@ impl Connection {
         self.conn_params.get_versions_mut().set_initial(version);
         self.tps.borrow_mut().set_version(version);
         self.tps.borrow_mut().set_remote_0rtt(Some(tp));
-        if !init_token.is_empty() {
-            self.address_validation = AddressValidationInfo::NewToken(init_token.to_vec());
+        if !fields.new_token().is_empty() {
+            self.address_validation = AddressValidationInfo::NewToken(fields.new_token().to_vec());
         }
         self.paths
             .primary()
