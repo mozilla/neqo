@@ -125,11 +125,8 @@ impl Node {
     pub fn default_client<I: IntoIterator<Item = Box<dyn Goal>>>(goals: I) -> Self {
         Self::new_client(
             Http3Parameters::default().connection_parameters(
-                // Simulator logic does not work with multi-packet MLKEM crypto flights.
                 // Simulated peer address never resolves, interface MTU is pointless.
-                ConnectionParameters::default()
-                    .mlkem(false)
-                    .pmtud_iface_mtu(false),
+                ConnectionParameters::default().pmtud_iface_mtu(false),
             ),
             boxed![ReachState::new(Http3State::Connected)],
             goals,
@@ -139,11 +136,8 @@ impl Node {
     pub fn default_server<I: IntoIterator<Item = Box<dyn Goal>>>(goals: I) -> Self {
         Self::new_server(
             Http3Parameters::default().connection_parameters(
-                // Simulator logic does not work with multi-packet MLKEM crypto flights.
                 // Simulated peer address never resolves, interface MTU is pointless.
-                ConnectionParameters::default()
-                    .mlkem(false)
-                    .pmtud_iface_mtu(false),
+                ConnectionParameters::default().pmtud_iface_mtu(false),
             ),
             boxed![ReachState::new(Http3State::Connected)],
             goals,

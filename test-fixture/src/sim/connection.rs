@@ -83,8 +83,7 @@ impl Node {
 
     pub fn default_client<I: IntoIterator<Item = Box<dyn Goal>>>(goals: I) -> Self {
         Self::new_client(
-            // Simulator logic does not work with multi-packet MLKEM crypto flights.
-            ConnectionParameters::default().pmtud(true).mlkem(false),
+            ConnectionParameters::default().pmtud(true),
             boxed![ReachState::new(State::Confirmed)],
             goals,
         )
@@ -92,8 +91,7 @@ impl Node {
 
     pub fn default_server<I: IntoIterator<Item = Box<dyn Goal>>>(goals: I) -> Self {
         Self::new_server(
-            // Simulator logic does not work with multi-packet MLKEM crypto flights.
-            ConnectionParameters::default().pmtud(true).mlkem(false),
+            ConnectionParameters::default().pmtud(true),
             boxed![ReachState::new(State::Confirmed)],
             goals,
         )
