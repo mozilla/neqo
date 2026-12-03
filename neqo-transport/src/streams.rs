@@ -8,6 +8,7 @@
 use std::{
     cell::RefCell,
     cmp::Ordering,
+    collections::BTreeMap,
     num::NonZeroUsize,
     rc::Rc,
     time::{Duration, Instant},
@@ -23,7 +24,7 @@ use crate::{
     frame::Frame,
     packet,
     recovery::{self, StreamRecoveryToken},
-    recv_stream::{RecvStream, RecvStreams},
+    recv_stream::{self, RecvStream, RecvStreams},
     send_stream::{SendStream, SendStreams, TransmissionPriority},
     stats::{FrameStats, Stats},
     stream_id::{MAX_STREAMS_LIMIT, StreamId, StreamType},
@@ -98,6 +99,10 @@ pub struct Streams {
     sender_fc: Rc<RefCell<SenderFlowControl<()>>>,
     receiver_fc: Rc<RefCell<ReceiverFlowControl<()>>>,
     remote_stream_limits: RemoteStreamLimits,
+    // Disjoint half-open ranges of remote uni ordinals below the high-water mark
+    // not yet explicitly referenced by the peer. Local operations can give an ID
+    // in a gap receive state, but it cannot retire before a peer FIN or reset.
+    implicit_uni: BTreeMap<u64, u64>,
     local_stream_limits: LocalStreamLimits,
     send: SendStreams,
     recv: RecvStreams,
@@ -119,6 +124,7 @@ impl Streams {
             sender_fc: Rc::new(RefCell::new(SenderFlowControl::new((), 0))),
             receiver_fc: Rc::new(RefCell::new(ReceiverFlowControl::new((), max_data))),
             remote_stream_limits: RemoteStreamLimits::new(limit_bidi, limit_uni, role),
+            implicit_uni: BTreeMap::new(),
             local_stream_limits: LocalStreamLimits::new(role),
             send: SendStreams::default(),
             recv: RecvStreams::new(role),
@@ -358,12 +364,12 @@ impl Streams {
                 stream_id,
                 max_data,
             } => {
-                if let Ok((_, Some(rs))) = self.obtain_stream(*stream_id) {
+                if let Ok(rs) = self.recv.get_mut(*stream_id) {
                     rs.max_stream_data_lost(*max_data);
                 }
             }
             StreamRecoveryToken::StopSending { stream_id } => {
-                if let Ok((_, Some(rs))) = self.obtain_stream(*stream_id) {
+                if let Ok(rs) = self.recv.get_mut(*stream_id) {
                     rs.stop_sending_lost();
                 }
             }
@@ -403,6 +409,7 @@ impl Streams {
     }
 
     pub fn clear_streams(&mut self) {
+        self.implicit_uni.clear();
         self.send.clear();
         self.recv.clear();
     }
@@ -417,12 +424,18 @@ impl Streams {
     /// # Returns
     /// `(bytes_read, fin)` where `fin` is `true` when the stream has ended.
     pub fn recv(&mut self, stream_id: StreamId, data: &mut [u8]) -> Res<(usize, bool)> {
-        self.recv.read(stream_id, data)
+        match self.recv.read(stream_id, data) {
+            Err(Error::InvalidStreamId) if self.implicit_uni_range(stream_id).is_some() => {
+                Ok((0, false))
+            }
+            result => result,
+        }
     }
 
     /// # Errors
     /// When the stream does not exist.
     pub fn stop_sending(&mut self, stream_id: StreamId, err: AppError) -> Res<()> {
+        self.ensure_local_recv_state(stream_id);
         self.recv.stop_sending(stream_id, err)
     }
 
@@ -439,61 +452,102 @@ impl Streams {
         self.remote_stream_limits[StreamType::UniDi].add_retired(removed_uni);
     }
 
+    fn insert_remote_recv(&mut self, id: StreamId, receive_limit: u64) {
+        self.recv.insert(
+            id,
+            RecvStream::new(
+                id,
+                receive_limit,
+                Rc::clone(&self.receiver_fc),
+                self.events.clone(),
+            ),
+        );
+    }
+
+    fn insert_remote_uni(&mut self, id: StreamId) {
+        let limit = self
+            .tps
+            .borrow()
+            .local()
+            .get_integer(InitialMaxStreamDataUni);
+        self.insert_remote_recv(id, limit);
+    }
+
+    fn implicit_uni_range(&self, id: StreamId) -> Option<(u64, u64)> {
+        if !id.is_recv_only(self.role) {
+            return None;
+        }
+        let index = id.index();
+        let (&start, &end) = self.implicit_uni.range(..=index).next_back()?;
+        (index < end).then_some((start, end))
+    }
+
+    fn ensure_local_recv_state(&mut self, id: StreamId) {
+        if self.recv.get_mut(id).is_err() && self.implicit_uni_range(id).is_some() {
+            self.insert_remote_uni(id);
+        }
+    }
+
     fn ensure_created_if_remote(&mut self, stream_id: StreamId) -> Res<()> {
-        if !stream_id.is_remote_initiated(self.role)
-            || !self.remote_stream_limits[stream_id.stream_type()].is_new_stream(stream_id)?
-        {
-            // If it is not a remote stream and stream already exist.
+        if !stream_id.is_remote_initiated(self.role) {
             return Ok(());
         }
 
-        let tp = match stream_id.stream_type() {
-            // From the local perspective, this is a remote- originated BiDi stream. From
-            // the remote perspective, this is a local-originated BiDi stream. Therefore,
-            // look at the local transport parameters for the
-            // INITIAL_MAX_STREAM_DATA_BIDI_REMOTE value to decide how much this endpoint
-            // will allow its peer to send.
-            StreamType::BiDi => InitialMaxStreamDataBidiRemote,
-            StreamType::UniDi => InitialMaxStreamDataUni,
-        };
-        let recv_initial_max_stream_data = self.tps.borrow().local().get_integer(tp);
+        if stream_id.is_uni() {
+            if let Some(skipped) =
+                self.remote_stream_limits[StreamType::UniDi].open_through(stream_id)?
+            {
+                if !skipped.is_empty() {
+                    self.implicit_uni.insert(skipped.start, skipped.end);
+                }
+                self.insert_remote_uni(stream_id);
+            } else if let Some((start, end)) = self.implicit_uni_range(stream_id) {
+                let index = stream_id.index();
+                if start < index {
+                    // The left range keeps its key; only its end changes.
+                    self.implicit_uni.insert(start, index);
+                } else {
+                    self.implicit_uni.remove(&start);
+                }
+                if index + 1 < end {
+                    self.implicit_uni.insert(index + 1, end);
+                }
+                if self.recv.get_mut(stream_id).is_err() {
+                    self.insert_remote_uni(stream_id);
+                }
+            } else {
+                return Ok(());
+            }
+            self.events.new_stream(stream_id);
+            return Ok(());
+        }
 
-        while self.remote_stream_limits[stream_id.stream_type()].is_new_stream(stream_id)? {
-            let next_stream_id =
-                self.remote_stream_limits[stream_id.stream_type()].take_stream_id();
+        if !self.remote_stream_limits[StreamType::BiDi].is_new_stream(stream_id)? {
+            return Ok(());
+        }
+        let recv_initial_max_stream_data = self
+            .tps
+            .borrow()
+            .local()
+            .get_integer(InitialMaxStreamDataBidiRemote);
+        let send_initial_max_stream_data = self
+            .tps
+            .borrow()
+            .remote()
+            .get_integer(InitialMaxStreamDataBidiLocal);
+        while self.remote_stream_limits[StreamType::BiDi].is_new_stream(stream_id)? {
+            let next_stream_id = self.remote_stream_limits[StreamType::BiDi].take_stream_id();
             self.events.new_stream(next_stream_id);
-
-            self.recv.insert(
+            self.insert_remote_recv(next_stream_id, recv_initial_max_stream_data);
+            self.send.insert(
                 next_stream_id,
-                RecvStream::new(
+                SendStream::new(
                     next_stream_id,
-                    recv_initial_max_stream_data,
-                    Rc::clone(&self.receiver_fc),
+                    send_initial_max_stream_data,
+                    Rc::clone(&self.sender_fc),
                     self.events.clone(),
                 ),
             );
-
-            if next_stream_id.is_bidi() {
-                // From the local perspective, this is a remote- originated BiDi stream.
-                // From the remote perspective, this is a local-originated BiDi stream.
-                // Therefore, look at the remote's transport parameters for the
-                // INITIAL_MAX_STREAM_DATA_BIDI_LOCAL value to decide how much this endpoint
-                // is allowed to send its peer.
-                let send_initial_max_stream_data = self
-                    .tps
-                    .borrow()
-                    .remote()
-                    .get_integer(InitialMaxStreamDataBidiLocal);
-                self.send.insert(
-                    next_stream_id,
-                    SendStream::new(
-                        next_stream_id,
-                        send_initial_max_stream_data,
-                        Rc::clone(&self.sender_fc),
-                        self.events.clone(),
-                    ),
-                );
-            }
         }
         Ok(())
     }
@@ -670,20 +724,297 @@ impl Streams {
         self.send.get(stream_id)
     }
 
+    /// Returns the receive side, creating it on demand for an implicitly opened
+    /// peer unidirectional stream. This does not queue a `NewStream` event.
+    ///
     /// # Errors
-    /// When the stream does not exist.
+    /// If the stream has no receive side, has not been opened, or has retired.
     pub fn get_recv_stream_mut(&mut self, stream_id: StreamId) -> Res<&mut RecvStream> {
+        self.ensure_local_recv_state(stream_id);
         self.recv.get_mut(stream_id)
+    }
+
+    pub(crate) fn recv_stats(&mut self, stream_id: StreamId) -> Res<recv_stream::Stats> {
+        if let Ok(stream) = self.recv.get_mut(stream_id) {
+            return Ok(stream.stats());
+        }
+        self.implicit_uni_range(stream_id)
+            .map(|_| recv_stream::Stats::new(0, 0))
+            .ok_or(Error::InvalidStreamId)
     }
 
     /// # Errors
     /// When the stream does not exist.
     pub fn keep_alive(&mut self, stream_id: StreamId, keep: bool) -> Res<()> {
-        self.recv.keep_alive(stream_id, keep)
+        match self.recv.keep_alive(stream_id, keep) {
+            Err(Error::InvalidStreamId) if self.implicit_uni_range(stream_id).is_some() => {
+                if keep {
+                    self.insert_remote_uni(stream_id);
+                    self.recv.keep_alive(stream_id, true)
+                } else {
+                    Ok(())
+                }
+            }
+            result => result,
+        }
     }
 
     #[must_use]
     pub fn need_keep_alive(&self) -> bool {
         self.recv.need_keep_alive()
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod test {
+    use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+
+    use neqo_common::{Role, event::Provider as _};
+
+    use super::Streams;
+    use crate::{
+        ConnectionEvent, ConnectionEvents, Error, StreamId, StreamType,
+        frame::Frame,
+        recovery::StreamRecoveryToken,
+        stats::FrameStats,
+        stream_id::MAX_STREAMS_LIMIT,
+        tparams::{
+            TransportParameterId::{InitialMaxStreamsUni, ResetStreamAt},
+            TransportParametersHandler,
+        },
+        version,
+    };
+
+    fn with_uni_limit(role: Role, limit: u64) -> Streams {
+        test_fixture::fixture_init();
+        let mut tps = TransportParametersHandler::new(role, version::Config::default());
+        tps.local_mut().set_integer(InitialMaxStreamsUni, limit);
+        tps.local_mut().set_empty(ResetStreamAt);
+        Streams::new(
+            Rc::new(RefCell::new(tps)),
+            role,
+            ConnectionEvents::default(),
+        )
+    }
+
+    #[test]
+    fn remote_uni_gap_is_one_range() {
+        for (role, last) in [Role::Client, Role::Server]
+            .into_iter()
+            .flat_map(|role| [1_000_000, MAX_STREAMS_LIMIT - 1].map(|last| (role, last)))
+        {
+            let mut streams = with_uni_limit(role, last + 1);
+            let mut events = streams.events.clone();
+            let first = StreamId::init(StreamType::UniDi, role.remote());
+            let id = |index| StreamId::new(first.as_u64() + index * 4_u64);
+
+            let mut stats = FrameStats::default();
+            streams.input_frame(&blocked(id(last)), &mut stats).unwrap();
+            assert!(events.events().eq([ConnectionEvent::NewStream {
+                stream_id: id(last)
+            }]));
+            assert_eq!(streams.implicit_uni, BTreeMap::from([(0, last)]));
+            assert!(streams.recv.get_mut(id(last)).is_ok());
+            assert!(streams.recv.get_mut(first).is_err());
+            let middle = last / 2;
+            assert!(streams.recv.get_mut(id(middle)).is_err());
+            for index in [middle, last - 1, 0] {
+                streams
+                    .input_frame(&blocked(id(index)), &mut stats)
+                    .unwrap();
+            }
+            assert_eq!(
+                streams.implicit_uni,
+                BTreeMap::from([(1, middle), (middle + 1, last - 1)])
+            );
+            assert!(streams.recv.get_mut(id(middle)).is_ok());
+            for _ in 0..2 {
+                streams.input_frame(&reset(id(middle)), &mut stats).unwrap();
+                streams.cleanup_closed_streams();
+                assert!(streams.recv.get_mut(id(middle)).is_err());
+                assert_eq!(streams.remote_stream_limits[StreamType::UniDi].retired(), 1);
+            }
+            streams.clear_streams();
+            assert!(streams.implicit_uni.is_empty());
+        }
+    }
+
+    fn fin(stream_id: StreamId) -> Frame<'static> {
+        Frame::Stream {
+            stream_id,
+            offset: 0,
+            fin: true,
+            fill: false,
+            data: b"",
+        }
+    }
+
+    fn reset(stream_id: StreamId) -> Frame<'static> {
+        Frame::ResetStream {
+            stream_id,
+            application_error_code: 3,
+            final_size: 0,
+        }
+    }
+
+    fn reliable_reset(stream_id: StreamId) -> Frame<'static> {
+        Frame::ResetStreamAt {
+            stream_id,
+            application_error_code: 3,
+            final_size: 0,
+            reliable_size: 0,
+        }
+    }
+
+    fn blocked(stream_id: StreamId) -> Frame<'static> {
+        Frame::StreamDataBlocked {
+            stream_id,
+            stream_data_limit: 0,
+        }
+    }
+
+    #[test]
+    fn remote_uni_opening_frames() {
+        let high = StreamId::new(31);
+        let low = StreamId::new(11);
+        let invalid = StreamId::new(35);
+        for frame in [fin, reset, reliable_reset, blocked] {
+            let mut streams = with_uni_limit(Role::Client, 8);
+            let mut stats = FrameStats::default();
+            for target in [high, low] {
+                let gaps = streams.implicit_uni.clone();
+                let new = streams.remote_stream_limits[StreamType::UniDi].is_new_stream(target);
+                assert_eq!(
+                    streams.input_frame(&frame(invalid), &mut stats),
+                    Err(Error::StreamLimit)
+                );
+                assert_eq!(
+                    streams.remote_stream_limits[StreamType::UniDi].is_new_stream(target),
+                    new
+                );
+                assert_eq!(streams.implicit_uni, gaps);
+                assert!(streams.recv.get_mut(invalid).is_err());
+                assert!(!streams.events.has_events());
+                streams.input_frame(&frame(target), &mut stats).unwrap();
+                assert_eq!(
+                    streams.events.next_event(),
+                    Some(ConnectionEvent::NewStream { stream_id: target })
+                );
+                streams.input_frame(&frame(target), &mut stats).unwrap();
+                assert!(
+                    !streams
+                        .events
+                        .events()
+                        .any(|e| matches!(e, ConnectionEvent::NewStream { .. }))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn local_operations_do_not_announce_remote_uni() {
+        let mut streams = with_uni_limit(Role::Client, 4);
+        let mut stats = FrameStats::default();
+        let low = StreamId::new(3);
+        let high = StreamId::new(15);
+        streams.input_frame(&blocked(high), &mut stats).unwrap();
+        assert!(
+            streams
+                .events
+                .events()
+                .eq([ConnectionEvent::NewStream { stream_id: high }])
+        );
+        assert_eq!(streams.recv(low, &mut [0]).unwrap(), (0, false));
+        let zeros = streams.recv_stats(low).unwrap();
+        assert_eq!((zeros.bytes_read, zeros.bytes_received), (0, 0));
+        streams.keep_alive(low, false).unwrap();
+        assert!(streams.recv.get_mut(low).is_err());
+        for invalid in [StreamId::new(2), StreamId::new(19)] {
+            assert_eq!(streams.recv(invalid, &mut []), Err(Error::InvalidStreamId));
+            assert!(matches!(
+                streams.recv_stats(invalid),
+                Err(Error::InvalidStreamId)
+            ));
+            assert_eq!(
+                streams.keep_alive(invalid, false),
+                Err(Error::InvalidStreamId)
+            );
+        }
+        streams.stop_sending(low, 7).unwrap();
+        let token = StreamRecoveryToken::StopSending { stream_id: low };
+        streams.lost(&token);
+        streams.acked(&token);
+        streams.cleanup_closed_streams();
+        assert_eq!(streams.implicit_uni, BTreeMap::from([(0, 3)]));
+        assert!(streams.recv.get_mut(low).is_ok());
+        assert!(!streams.events.has_events());
+        streams.input_frame(&reset(low), &mut stats).unwrap();
+        assert!(streams.events.events().eq([
+            ConnectionEvent::NewStream { stream_id: low },
+            ConnectionEvent::RecvStreamReset {
+                stream_id: low,
+                app_error: 3
+            }
+        ]));
+        streams.cleanup_closed_streams();
+        assert_eq!(streams.remote_stream_limits[StreamType::UniDi].retired(), 1);
+        assert!(streams.recv.get_mut(low).is_err());
+        assert_eq!(streams.recv(low, &mut []), Err(Error::InvalidStreamId));
+    }
+
+    #[test]
+    fn peer_fin_after_local_stop_can_be_the_last_notification() {
+        let mut streams = with_uni_limit(Role::Client, 3);
+        let mut stats = FrameStats::default();
+        let high = StreamId::new(11);
+        let low = StreamId::new(7);
+        streams.input_frame(&blocked(high), &mut stats).unwrap();
+        assert!(
+            streams
+                .events
+                .events()
+                .eq([ConnectionEvent::NewStream { stream_id: high }])
+        );
+
+        streams.stop_sending(low, 7).unwrap();
+        assert!(!streams.events.has_events());
+        streams.input_frame(&fin(low), &mut stats).unwrap();
+        streams.acked(&StreamRecoveryToken::StopSending { stream_id: low });
+        streams.cleanup_closed_streams();
+        assert!(
+            streams
+                .events
+                .events()
+                .eq([ConnectionEvent::NewStream { stream_id: low }])
+        );
+        assert!(matches!(
+            streams.recv_stats(low),
+            Err(Error::InvalidStreamId)
+        ));
+    }
+
+    #[test]
+    fn clearing_remote_uni_drops_gaps_and_local_state() {
+        for clear in [Streams::clear_streams, Streams::zero_rtt_rejected] {
+            let mut streams = with_uni_limit(Role::Client, 4);
+            let high = StreamId::new(15);
+            let low = StreamId::new(3);
+            streams
+                .input_frame(&blocked(high), &mut FrameStats::default())
+                .unwrap();
+            streams.keep_alive(low, true).unwrap();
+            assert!(streams.need_keep_alive());
+            assert_eq!(streams.implicit_uni, BTreeMap::from([(0, 3)]));
+            clear(&mut streams);
+            assert!(streams.implicit_uni.is_empty());
+            assert!(!streams.need_keep_alive());
+            for id in [low, high] {
+                assert!(matches!(
+                    streams.recv_stats(id),
+                    Err(Error::InvalidStreamId)
+                ));
+            }
+        }
     }
 }

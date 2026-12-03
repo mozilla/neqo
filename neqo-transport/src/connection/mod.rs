@@ -4017,9 +4017,7 @@ impl Connection {
     /// # Errors
     /// When the stream does not exist.
     pub fn recv_stream_stats(&mut self, stream_id: StreamId) -> Res<recv_stream::Stats> {
-        let stream = self.streams.get_recv_stream_mut(stream_id)?;
-
-        Ok(stream.stats())
+        self.streams.recv_stats(stream_id)
     }
 
     /// Send data on a stream.
