@@ -51,6 +51,7 @@ use crate::{
     frame::{CloseError, Frame, FrameEncoder as _, FrameType},
     packet,
     path::{Path, PathRef, Paths},
+    pmtud::Pmtud,
     qlog,
     quic_datagrams::{DATAGRAM_FRAME_TYPE_VARINT_LEN, QuicDatagrams},
     recovery::{self, SendProfile, sent},
@@ -2729,7 +2730,7 @@ impl Connection {
         let mut max_datagram_size = None;
         let mut num_datagrams = 0;
         let mtu = path.borrow().plpmtu();
-        let address_family_max_mtu = path.borrow().pmtud().address_family_max_mtu();
+        let max_plpmtu = Pmtud::max_plpmtu(path.borrow().remote_address().ip());
 
         loop {
             if max_datagrams.get() <= num_datagrams {
@@ -2758,11 +2759,11 @@ impl Connection {
                 // larger than the ones already in the batch.
                 datagram_size < mtu
                 // GSO allows total datagram batch size up to the address family
-                // max MTU. If the next datagram could exceed that limit, break.
+                // max PLPMTU. If the next datagram could exceed that limit, break.
                 //
                 // See for example Linux kernel:
-                // https://github.com/torvalds/linux/blob/fb4d33ab452ea254e2c319bac5703d1b56d895bf/include/linux/netdevice.h#L2402
-                || address_family_max_mtu - send_buffer.len() < mtu
+                // https://github.com/torvalds/linux/blob/d06ce6f1eb5eeffd4ebcfde345dc34a98131d106/net/ipv4/ip_output.c#L997
+                || max_plpmtu - send_buffer.len() < mtu
             }) {
                 break;
             }
