@@ -591,6 +591,30 @@ impl TxBuffer {
     }
 }
 
+/// Tracks the lifecycle of a closed stream's FIN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinState {
+    /// Not sent yet.
+    Unsent,
+    /// Sent, but not yet acknowledged nor declared lost.
+    Sent,
+    /// Sent, but declared lost.
+    Lost,
+    /// Acknowledged by the peer.
+    Acked,
+}
+
+impl FinState {
+    /// Whether the FIN needs to be sent.
+    const fn needs_sending(self, retransmission_only: bool) -> bool {
+        match self {
+            Self::Lost => true,
+            Self::Unsent => !retransmission_only,
+            Self::Sent | Self::Acked => false,
+        }
+    }
+}
+
 /// QUIC sending stream states, based on -transport 3.1.
 #[derive(Debug)]
 pub enum State {
@@ -609,8 +633,7 @@ pub enum State {
     // sent for the first time.
     DataSent {
         send_buf: TxBuffer,
-        fin_sent: bool,
-        fin_acked: bool,
+        fin_state: FinState,
         /// See [`State::Send::committed`].
         committed: u64,
     },
@@ -958,9 +981,16 @@ impl SendStream {
             }
             State::DataSent {
                 ref mut send_buf,
-                fin_sent,
+                fin_state,
                 ..
-            } => send_buf.has_next_bytes() || !fin_sent,
+            } => {
+                let has_data = if retransmission_only {
+                    send_buf.has_next_bytes_before(self.retransmission_offset)
+                } else {
+                    send_buf.has_next_bytes()
+                };
+                has_data || fin_state.needs_sending(retransmission_only)
+            }
             // Only committed data below `reliable_size` is (re)transmitted (and on a
             // retransmission, only data below the retransmission offset); no FIN.
             State::ResetSentReliable {
@@ -983,40 +1013,41 @@ impl SendStream {
     /// If this is a retransmission, cut off what is sent at the retransmission
     /// offset.
     fn next_bytes(&mut self, retransmission_only: bool) -> Option<(u64, &[u8])> {
+        // Truncates `slice` at `limit - offset`.
+        fn truncate_slice_at(offset: u64, slice: &[u8], limit: u64) -> Option<&[u8]> {
+            trace!("next_bytes apply limit at {limit}");
+            (offset < limit).then(|| {
+                let len = usize::try_from(limit - offset).unwrap_or(usize::MAX);
+                &slice[..min(len, slice.len())]
+            })
+        }
+
         match self.state {
             State::Send {
                 ref mut send_buf, ..
             } => {
-                let (offset, slice) = send_buf.next_bytes()?;
+                let (offset, mut slice) = send_buf.next_bytes()?;
                 if retransmission_only {
-                    trace!(
-                        "next_bytes apply retransmission limit at {}",
-                        self.retransmission_offset
-                    );
-                    (self.retransmission_offset > offset).then(|| {
-                        let delta = usize::try_from(self.retransmission_offset - offset)
-                            .unwrap_or(usize::MAX);
-                        let len = min(delta, slice.len());
-                        (offset, &slice[..len])
-                    })
-                } else {
-                    Some((offset, slice))
+                    slice = truncate_slice_at(offset, slice, self.retransmission_offset)?;
                 }
+                Some((offset, slice))
             }
             State::DataSent {
                 ref mut send_buf,
-                fin_sent,
+                fin_state,
                 ..
             } => {
                 let used = send_buf.used(); // immutable first
-                let bytes = send_buf.next_bytes();
-                if bytes.is_some() {
-                    bytes
-                } else if fin_sent {
-                    None
-                } else {
-                    // Send empty stream frame with fin set
+                if let Some((offset, mut slice)) = send_buf.next_bytes() {
+                    if retransmission_only {
+                        slice = truncate_slice_at(offset, slice, self.retransmission_offset)?;
+                    }
+                    Some((offset, slice))
+                } else if fin_state.needs_sending(retransmission_only) {
+                    // Send empty stream frame with fin set.
                     Some((used, &[]))
+                } else {
+                    None
                 }
             }
             // (Re)transmit committed data, truncated so `offset + len <= reliable_size`, and
@@ -1034,11 +1065,8 @@ impl SendStream {
                     reliable_size
                 };
                 let (offset, slice) = send_buf.next_bytes()?;
-                (offset < limit).then(|| {
-                    let cap = usize::try_from(limit - offset).unwrap_or(usize::MAX);
-                    let len = min(cap, slice.len());
-                    (offset, &slice[..len])
-                })
+                let slice = truncate_slice_at(offset, slice, limit)?;
+                Some((offset, slice))
             }
             State::Ready { .. }
             | State::DataRecvd { .. }
@@ -1316,8 +1344,11 @@ impl SendStream {
             self.send_blocked_if_space_needed(0);
         }
 
-        if fin && let State::DataSent { fin_sent, .. } = &mut self.state {
-            *fin_sent = true;
+        if fin
+            && let State::DataSent { fin_state, .. } = &mut self.state
+            && *fin_state != FinState::Acked
+        {
+            *fin_state = FinState::Sent;
         }
     }
 
@@ -1338,14 +1369,14 @@ impl SendStream {
             }
             State::DataSent {
                 ref mut send_buf,
-                ref mut fin_acked,
+                ref mut fin_state,
                 ..
             } => {
                 send_buf.mark_as_acked(offset, len);
                 if fin {
-                    *fin_acked = true;
+                    *fin_state = FinState::Acked;
                 }
-                if *fin_acked && send_buf.buffered() == 0 {
+                if *fin_state == FinState::Acked && send_buf.buffered() == 0 {
                     self.conn_events.send_stream_complete(self.stream_id);
                     let retired = send_buf.retired();
                     let buffered = to_u64(send_buf.buffered());
@@ -1409,13 +1440,11 @@ impl SendStream {
         }
 
         if fin
-            && let State::DataSent {
-                fin_sent,
-                fin_acked,
-                ..
-            } = &mut self.state
+            && let State::DataSent { fin_state, .. } = &mut self.state
+            && *fin_state != FinState::Acked
         {
-            *fin_sent = *fin_acked;
+            debug_assert_ne!(*fin_state, FinState::Unsent);
+            *fin_state = FinState::Lost;
         }
     }
 
@@ -1540,8 +1569,7 @@ impl SendStream {
             State::Ready { .. } => {
                 self.state.transition(State::DataSent {
                     send_buf: TxBuffer::new(),
-                    fin_sent: false,
-                    fin_acked: false,
+                    fin_state: FinState::Unsent,
                     committed: 0,
                 });
             }
@@ -1554,8 +1582,7 @@ impl SendStream {
                 let committed = *committed;
                 self.state.transition(State::DataSent {
                     send_buf: owned_buf,
-                    fin_sent: false,
-                    fin_acked: false,
+                    fin_state: FinState::Unsent,
                     committed,
                 });
             }
@@ -4588,8 +4615,69 @@ mod tests {
     fn has_data_at_data_sent_fin_pending() {
         let mut s =
             stream_with_priority(TransmissionPriority::Normal, RetransmissionPriority::Same);
-        s.close(); // Ready → DataSent { fin_sent: false }
+        s.close(); // Ready → DataSent { fin_state: Unsent }
         assert_has_data_only_at(&mut s, &[TransmissionPriority::Normal]);
+    }
+
+    // A closed stream (DataSent) with unsent data reports true only at its transmission
+    // priority: new data must not be sent at the retransmission priority.
+    #[test]
+    fn has_data_at_data_sent_with_data() {
+        let mut s =
+            stream_with_priority(TransmissionPriority::Normal, RetransmissionPriority::Higher);
+        let eff = TransmissionPriority::Normal + RetransmissionPriority::Higher;
+        assert_eq!(eff, TransmissionPriority::High);
+
+        s.send(&[0u8; 10]).unwrap();
+        s.close(); // Send → DataSent { fin_state: Unsent }
+        assert_has_data_only_at(&mut s, &[TransmissionPriority::Normal]);
+        assert_eq!(stream_frames_written(&mut s, eff), 0);
+        assert_eq!(
+            stream_frames_written(&mut s, TransmissionPriority::Normal),
+            1
+        );
+        assert_has_data_only_at(&mut s, &[]);
+    }
+
+    // A closed stream (DataSent) with lost data reports true at its effective priority too.
+    #[test]
+    fn has_data_at_data_sent_retransmission() {
+        let mut s =
+            stream_with_priority(TransmissionPriority::Normal, RetransmissionPriority::Higher);
+        let eff = TransmissionPriority::Normal + RetransmissionPriority::Higher;
+        assert_eq!(eff, TransmissionPriority::High);
+
+        s.send(&[0u8; 10]).unwrap();
+        s.close();
+        assert_has_data_only_at(&mut s, &[TransmissionPriority::Normal]);
+        assert_eq!(
+            stream_frames_written(&mut s, TransmissionPriority::Normal),
+            1
+        );
+        s.mark_as_lost(0, 10, true);
+        assert_has_data_only_at(&mut s, &[TransmissionPriority::Normal, eff]);
+        assert_eq!(stream_frames_written(&mut s, eff), 1);
+        assert_has_data_only_at(&mut s, &[]);
+    }
+
+    // A lost FIN (without lost data) is retransmitted at the effective priority.
+    #[test]
+    fn has_data_at_data_sent_fin_lost() {
+        let mut s =
+            stream_with_priority(TransmissionPriority::Normal, RetransmissionPriority::Higher);
+        let eff = TransmissionPriority::Normal + RetransmissionPriority::Higher;
+        assert_eq!(eff, TransmissionPriority::High);
+
+        s.send(&[0u8; 10]).unwrap();
+        s.close();
+        assert_eq!(
+            stream_frames_written(&mut s, TransmissionPriority::Normal),
+            1
+        );
+        s.mark_as_lost(10, 0, true);
+        assert_has_data_only_at(&mut s, &[TransmissionPriority::Normal, eff]);
+        assert_eq!(stream_frames_written(&mut s, eff), 1);
+        assert_has_data_only_at(&mut s, &[]);
     }
 
     // After a reset frame is sent and then lost, the stream reports true at
