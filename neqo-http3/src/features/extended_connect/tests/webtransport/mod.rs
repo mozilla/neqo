@@ -13,7 +13,7 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use neqo_common::{event::Provider as _, header::HeadersExt as _, to_u64};
 use neqo_transport::{
-    ConnectionParameters, Pmtud, StreamId, StreamType, recv_stream, send_stream,
+    ConnectionId, ConnectionParameters, Pmtud, StreamId, StreamType, recv_stream, send_stream,
     streams::SendGroupId,
 };
 use nss::AuthenticationStatus;
@@ -29,8 +29,14 @@ use crate::{
     webtransport::{ClientSession as _, ServerEvent, ServerSession},
 };
 
-// Leave space for large QUIC header.
-const DATAGRAM_SIZE: u64 = to_u64(Pmtud::default_plpmtu(DEFAULT_ADDR.ip())) - 40;
+/// Largest short-header packet overhead: a flags byte, the longest connection
+/// ID (`CountingConnectionIdGenerator` picks up to 20 bytes), the 4-byte packet
+/// number `Connection::max_datagram_size` assumes, and the 16-byte AEAD tag.
+const MAX_PACKET_OVERHEAD: u64 = 1 + to_u64(ConnectionId::MAX_LEN) + 4 + 16;
+
+/// Small enough that the peer's `max_datagram_frame_size`, not the path MTU,
+/// is always what limits the datagram size, whatever connection ID is chosen.
+const DATAGRAM_SIZE: u64 = to_u64(Pmtud::default_plpmtu(DEFAULT_ADDR.ip())) - MAX_PACKET_OVERHEAD;
 
 pub fn wt_default_parameters() -> Http3Parameters {
     Http3Parameters::default()

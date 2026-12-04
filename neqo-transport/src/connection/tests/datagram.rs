@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     CloseReason, Connection, ConnectionParameters, Error, MAX_DATAGRAM_FRAME_SIZE,
-    MIN_INITIAL_PACKET_SIZE, Pmtud, Stats, StreamId, StreamType,
+    MIN_INITIAL_PACKET_SIZE, Output, Pmtud, Stats, StreamId, StreamType,
     connection::tests::{DEFAULT_ADDR, default_client},
     datagram_queue::{DatagramQueueOutcome, DroppedDatagrams, default_max_age},
     events::{ConnectionEvent, OutgoingDatagramOutcome},
@@ -23,6 +23,7 @@ use crate::{
     recovery,
     send_stream::{RetransmissionPriority, TransmissionPriority},
     streams::SendGroupId,
+    tracking::PacketNumberSpace,
 };
 
 /// Minimum overhead for a short header packet carrying a DATAGRAM frame:
@@ -34,6 +35,8 @@ use crate::{
 const MIN_DATAGRAM_PACKET_OVERHEAD: usize = 8 + 1 + 1 + 1 + 16;
 const DATAGRAM_LEN_MTU: usize =
     Pmtud::default_plpmtu(DEFAULT_ADDR.ip()) - MIN_DATAGRAM_PACKET_OVERHEAD;
+/// The largest datagram that fits into a packet, as reported by `Connection::max_datagram_size`.
+const DATAGRAM_LEN_MAX_REPORTED: usize = DATAGRAM_LEN_MTU - (packet::MAX_PACKET_NUMBER_LEN - 1);
 const DATA_MTU: &[u8] = &[1; DATAGRAM_LEN_MTU];
 const DATA_BIGGER_THAN_MTU: &[u8] = &[0; 2 * DATAGRAM_LEN_MTU];
 const _: () = assert!(DATA_BIGGER_THAN_MTU.len() > DATAGRAM_LEN_MTU);
@@ -218,12 +221,70 @@ fn mtu_limit() {
 
     assert_eq!(
         client.max_datagram_size(),
-        Ok((DATAGRAM_LEN_MTU).try_into().unwrap())
+        Ok(to_u64(DATAGRAM_LEN_MAX_REPORTED))
     );
     assert_eq!(
         server.max_datagram_size(),
-        Ok((DATAGRAM_LEN_MTU).try_into().unwrap())
+        Ok(to_u64(DATAGRAM_LEN_MAX_REPORTED))
     );
+}
+
+#[test]
+fn max_datagram_size_stable_with_unacked_packets() {
+    const SMALL: &[u8] = &[0; 1];
+
+    let (mut client, _) = connect_datagram();
+    let max_datagram_size_start = client.max_datagram_size().unwrap();
+    assert_eq!(max_datagram_size_start, to_u64(DATAGRAM_LEN_MAX_REPORTED));
+
+    // The largest ACKed packet should not change during the whole test
+    let largest_acknowledged = client
+        .loss_recovery
+        .largest_acknowledged_pn(PacketNumberSpace::ApplicationData);
+
+    // Utility function to get the next packet number's length
+    let next_pn_len = |c: &Connection| {
+        let (_, tx) = c
+            .crypto
+            .states()
+            .select_tx(c.version, PacketNumberSpace::ApplicationData)
+            .unwrap();
+        let next_pn = tx.next_pn();
+        Connection::packet_number_len(next_pn, largest_acknowledged)
+    };
+
+    // Send many small packets that are never ACKed, to increase the packet number.
+    let mut now = now();
+    assert_eq!(next_pn_len(&client), 1);
+    while next_pn_len(&client) == 1 {
+        assert_eq!(
+            client.enqueue_datagram(
+                StreamId::new(0),
+                SMALL.to_vec(),
+                None,
+                now,
+                SendGroupId::new(0),
+                0
+            ),
+            Ok(DatagramQueueOutcome::Ok)
+        );
+        let out = match client.process_output(now) {
+            Output::Callback(t) => {
+                now += t;
+                client.process_output(now).dgram()
+            }
+            output => output.dgram(),
+        };
+        assert!(out.is_some(), "should not be blocked by congestion control");
+        assert_eq!(
+            client
+                .loss_recovery
+                .largest_acknowledged_pn(PacketNumberSpace::ApplicationData),
+            largest_acknowledged
+        );
+    }
+    assert_eq!(next_pn_len(&client), 2);
+    assert_eq!(client.max_datagram_size(), Ok(max_datagram_size_start));
 }
 
 #[test]
