@@ -7,14 +7,14 @@
 use std::{cell::RefCell, rc::Rc};
 
 use neqo_common::{Datagram, event::Provider as _};
-use test_fixture::now;
+use test_fixture::{SharedVec, now};
 
 use super::{
     super::{Connection, Error, Output},
-    connect, default_client, default_server, fill_cwnd, maybe_authenticate,
+    connect, default_client, default_server, fill_cwnd, maybe_authenticate, new_client_with_qlog,
 };
 use crate::{
-    ConnectionEvent, StreamId, StreamType,
+    ConnectionEvent, ConnectionParameters, StreamId, StreamType,
     addr_valid::{AddressValidation, ValidateAddress},
     send_stream::{RetransmissionPriority, TransmissionPriority},
 };
@@ -393,4 +393,82 @@ fn low() {
     assert_eq!(stats_after.crypto, stats_before.crypto + 1);
     assert_eq!(stats_after.new_token, 1);
     assert_eq!(stats_after.stream, stats_before.stream + 1);
+}
+
+/// Returns the IDs of the streams that have a STREAM frame in the client's next datagram.
+fn streams_in_next_datagram(client: &mut Connection, qlog: &SharedVec) -> Vec<StreamId> {
+    let qlog_start_offset = qlog.to_string().len();
+    client
+        .process_output(now())
+        .dgram()
+        .expect("client should send a datagram");
+
+    // We don't have an easy way to decrypt the client's datagram, so we resort to qlog.
+    let log = qlog.to_string();
+    log[qlog_start_offset..]
+        .split('\u{1e}')
+        .filter(|record| !record.trim().is_empty())
+        .map(|record| serde_json::from_str::<serde_json::Value>(record).expect("valid qlog record"))
+        .filter(|event| event["name"] == "quic:packet_sent")
+        .flat_map(|event| {
+            event["data"]["frames"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter(|frame| frame["frame_type"] == "stream")
+        .map(|frame| StreamId::new(frame["stream_id"].as_u64().expect("stream_id is a number")))
+        .collect()
+}
+
+#[test]
+fn tiny_stream_does_not_overtake_earlier_stream() {
+    let (mut client, client_qlog) = new_client_with_qlog(ConnectionParameters::default());
+    let mut server = default_server();
+    connect(&mut client, &mut server);
+
+    let id_first = client.stream_create(StreamType::UniDi).unwrap();
+    fill_stream(&mut client, id_first);
+
+    // The stream opens and closes in a single STREAM frame with the FIN bit set
+    let id_second = client.stream_create(StreamType::UniDi).unwrap();
+    client.stream_send(id_second, &[0x42; 100]).unwrap();
+    client.stream_close_send(id_second).unwrap();
+
+    let stream_ids = streams_in_next_datagram(&mut client, &client_qlog);
+    assert!(
+        !stream_ids.contains(&id_second),
+        "{id_second} was sent ahead of {id_first}: {stream_ids:?}"
+    );
+}
+
+#[test]
+fn fin_frame_does_not_overtake_higher_priority_stream() {
+    let (mut client, client_qlog) = new_client_with_qlog(ConnectionParameters::default());
+    let mut server = default_server();
+    connect(&mut client, &mut server);
+
+    let id_normal = client.stream_create(StreamType::UniDi).unwrap();
+    fill_stream(&mut client, id_normal);
+    client.stream_close_send(id_normal).unwrap();
+
+    let id_high = client.stream_create(StreamType::UniDi).unwrap();
+    fill_stream(&mut client, id_high);
+    client
+        .stream_priority(
+            id_high,
+            TransmissionPriority::High,
+            RetransmissionPriority::default(),
+        )
+        .unwrap();
+
+    let stream_ids = streams_in_next_datagram(&mut client, &client_qlog);
+    assert!(
+        !stream_ids.contains(&id_normal),
+        "Normal {id_normal} was sent ahead of High {id_high}: {stream_ids:?}"
+    );
+    assert!(
+        stream_ids.contains(&id_high),
+        "High {id_high} was not sent: {stream_ids:?}"
+    );
 }
