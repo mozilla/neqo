@@ -430,6 +430,16 @@ impl Http3Client {
         Ok(())
     }
 
+    /// Set the PLPMTU of the underlying QUIC connection to a fixed value.
+    ///
+    /// # Errors
+    ///
+    /// See [`Connection::set_plpmtu`].
+    pub fn set_plpmtu(&mut self, plpmtu: usize, now: Instant) -> Res<()> {
+        self.conn.set_plpmtu(plpmtu, now)?;
+        Ok(())
+    }
+
     /// Get the connection id, which is useful for disambiguating connections to
     /// the same origin.
     ///

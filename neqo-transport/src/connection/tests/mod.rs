@@ -925,3 +925,36 @@ fn dropped_batch_recycles_buffer() {
         .unwrap();
     assert_eq!(batch.data().as_ptr(), ptr);
 }
+
+/// The packet number encoding grows and shrinks with the number of
+/// unacknowledged packets.
+#[test]
+fn packet_number_len_follows_unacked_range() {
+    // Before anything is acknowledged
+    assert_eq!(Connection::packet_number_len(0, None), 1);
+    assert_eq!(Connection::packet_number_len(255, None), 2);
+    // After an ACK
+    assert_eq!(Connection::packet_number_len(1_000 + 127, Some(1_000)), 1);
+    assert_eq!(Connection::packet_number_len(1_000 + 128, Some(1_000)), 2);
+    assert_eq!(
+        Connection::packet_number_len(1_000 + 0x7fff, Some(1_000)),
+        2
+    );
+    assert_eq!(
+        Connection::packet_number_len(1_000 + 0x8000, Some(1_000)),
+        3
+    );
+    assert_eq!(
+        Connection::packet_number_len(1_000 + 0x7f_ffff, Some(1_000)),
+        3
+    );
+    assert_eq!(
+        Connection::packet_number_len(1_000 + 0x80_0000, Some(1_000)),
+        4
+    );
+    // Shrink from 2 to 1 once ACKs catch up
+    assert_eq!(
+        Connection::packet_number_len(1_000 + 128, Some(1_000 + 100)),
+        1
+    );
+}

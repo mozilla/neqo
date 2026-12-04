@@ -51,9 +51,8 @@ pub trait ClientSession {
     /// Returns error if the session ID is invalid.
     fn webtransport_session_protocol(&self, session_id: StreamId) -> Res<Option<String>>;
 
-    /// Returns the current max size of a datagram that can fit into a packet.
-    /// The value will change over time depending on the encoded size of the
-    /// packet number, ack frames, etc.
+    /// Returns the current max size of a datagram that can be sent on the
+    /// specified WebTransport session.
     ///
     /// # Errors
     ///
@@ -1054,9 +1053,8 @@ impl ServerSession {
         self.stream_handler.conn.borrow().remote_datagram_size()
     }
 
-    /// Returns the current max size of a datagram that can fit into a packet.
-    /// The value will change over time depending on the encoded size of the
-    /// packet number, ack frames, etc.
+    /// Returns the current max size of a datagram that can be sent on this
+    /// WebTransport session.
     ///
     /// # Errors
     ///

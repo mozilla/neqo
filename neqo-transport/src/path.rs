@@ -72,6 +72,9 @@ pub struct Paths {
 
     /// The peer's `max_udp_payload_size` transport parameter, once known.
     peer_max_udp_payload: Option<usize>,
+
+    /// The fixed PLPMTU set with [`Paths::set_plpmtu`], if any.
+    plpmtu: Option<usize>,
 }
 
 impl Paths {
@@ -87,6 +90,7 @@ impl Paths {
             pmtud,
             pmtud_iface_mtu: pmtud && conn_params.pmtud_iface_mtu_enabled(),
             peer_max_udp_payload: None,
+            plpmtu: None,
         }
     }
 
@@ -117,6 +121,15 @@ impl Paths {
         for p in &self.paths {
             p.borrow_mut()
                 .set_peer_max_udp_payload(peer_max_udp_payload, now);
+        }
+    }
+
+    /// Applies a fixed PLPMTU to current and future permanent paths.
+    pub fn set_plpmtu(&mut self, plpmtu: usize, stats: &mut Stats, now: Instant) {
+        debug_assert!(!self.pmtud);
+        self.plpmtu = Some(plpmtu);
+        for p in &self.paths {
+            p.borrow_mut().set_plpmtu(plpmtu, stats, now);
         }
     }
 
@@ -194,7 +207,13 @@ impl Paths {
                 }
             }
         }
-        // Temporary paths don't send, so they only get the peer's limit here.
+
+        // The fixed PLPMTU and the peer's limit only get set on permanent paths, which is all right
+        // because temporary paths don't send. We have to set them now this path is becoming
+        // permanent.
+        if let Some(plpmtu) = self.plpmtu {
+            path.borrow_mut().set_plpmtu(plpmtu, stats, now);
+        }
         if let Some(peer_max_udp_payload) = self.peer_max_udp_payload {
             path.borrow_mut()
                 .set_peer_max_udp_payload(peer_max_udp_payload, now);
@@ -1057,6 +1076,10 @@ impl Path {
     pub fn set_peer_max_udp_payload(&mut self, peer_max_udp_payload: usize, now: Instant) {
         self.sender
             .set_peer_max_udp_payload(peer_max_udp_payload, now);
+    }
+
+    pub fn set_plpmtu(&mut self, plpmtu: usize, stats: &mut Stats, now: Instant) {
+        self.sender.set_plpmtu(plpmtu, stats, now);
     }
 
     /// Read-only access to the owned sender.

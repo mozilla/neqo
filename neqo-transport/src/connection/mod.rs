@@ -51,6 +51,7 @@ use crate::{
     frame::{CloseError, Frame, FrameEncoder as _, FrameType},
     packet,
     path::{Path, PathRef, Paths},
+    pmtud::MAX_FIXED_PLPMTU,
     qlog,
     quic_datagrams::{DATAGRAM_FRAME_TYPE_VARINT_LEN, QuicDatagrams},
     recovery::{self, SendProfile, sent},
@@ -2391,18 +2392,28 @@ impl Connection {
         }
 
         let pn = tx.next_pn(); // Deliberately not closed at 2^62-1 (RFC 9000 Section 12.3).
+        let pn_len = Self::packet_number_len(pn, largest_acknowledged);
+        // TODO(mt) also use `4*path CWND/path MTU` to set a minimum length.
+        builder.pn(pn, pn_len);
+
+        (pt, builder, pn)
+    }
+
+    /// The number of bytes used to encode packet number `pn`, given the largest
+    /// packet number acknowledged by the peer in the same number space.
+    fn packet_number_len(
+        pn: packet::Number,
+        largest_acknowledged: Option<packet::Number>,
+    ) -> usize {
         let unacked_range = largest_acknowledged.map_or_else(|| pn + 1, |la| (pn - la) << 1);
         // Count how many bytes in this range are non-zero.
         // The conversion is safe because the maximum value is 8.
         let pn_len = size_of::<packet::Number>() - expect_usize(unacked_range.leading_zeros() / 8);
         assert!(
             pn_len > 0,
-            "pn_len can't be zero as unacked_range should be > 0, pn {pn}, largest_acknowledged {largest_acknowledged:?}, tx {tx}"
+            "pn_len can't be zero as unacked_range should be > 0, pn {pn}, largest_acknowledged {largest_acknowledged:?}"
         );
-        // TODO(mt) also use `4*path CWND/path MTU` to set a minimum length.
-        builder.pn(pn, pn_len);
-
-        (pt, builder, pn)
+        pn_len
     }
 
     fn can_grease_quic_bit(&self) -> bool {
@@ -4183,9 +4194,32 @@ impl Connection {
             .is_some_and(|tp| tp.get_empty(ResetStreamAt))
     }
 
+    /// Set the PLPMTU, i.e. the maximum UDP payload this connection sends, to a fixed value. This
+    /// applies to all current and future paths and can be called at any time.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if PMTUD is enabled for this connection, or if `plpmtu` is invalid
+    /// (below 1200 or larger than an IP packet can carry).
+    pub fn set_plpmtu(&mut self, plpmtu: usize, now: Instant) -> Res<()> {
+        if self.conn_params.pmtud_enabled() {
+            warn!("[{self}] Cannot set a fixed PLPMTU with PMTUD enabled");
+            return Err(Error::InvalidInput);
+        }
+        if !(packet::MIN_INITIAL_PACKET_SIZE..=MAX_FIXED_PLPMTU).contains(&plpmtu) {
+            warn!("[{self}] Invalid PLPMTU {plpmtu}");
+            return Err(Error::InvalidInput);
+        }
+        self.paths
+            .set_plpmtu(plpmtu, &mut self.stats.borrow_mut(), now);
+        Ok(())
+    }
+
     /// Returns the current max size of a datagram that can fit into a packet.
-    /// The value will change over time depending on the encoded size of the
-    /// packet number, ack frames, etc.
+    ///
+    /// To keep the value reasonably stable, we assume the packet number is
+    /// always encoded at its worst-case length of 4 bytes. Still, this value
+    /// will change over time depending on the path's MTU and other factors.
     ///
     /// # Errors
     /// The function returns `NotAvailable` if datagrams are not enabled.
@@ -4209,7 +4243,10 @@ impl Connection {
         let mut buffer = Vec::new();
         let encoder = Encoder::new_borrowed_vec(&mut buffer);
 
-        let (_, builder, _) = Self::build_packet_header(
+        let largest_acknowledged = self
+            .loss_recovery
+            .largest_acknowledged_pn(PacketNumberSpace::ApplicationData);
+        let (_, builder, pn) = Self::build_packet_header(
             &path.borrow(),
             epoch,
             encoder,
@@ -4218,12 +4255,15 @@ impl Connection {
             version,
             false,
             usize::MAX,
-            self.loss_recovery
-                .largest_acknowledged_pn(PacketNumberSpace::ApplicationData),
+            largest_acknowledged,
         );
 
+        // Replace the next packet number's length with the maximum packet number length.
+        let header_len = builder.len() - Self::packet_number_len(pn, largest_acknowledged)
+            + packet::MAX_PACKET_NUMBER_LEN;
+
         let data_len_possible = to_u64(
-            mtu.saturating_sub(tx.expansion() + builder.len() + DATAGRAM_FRAME_TYPE_VARINT_LEN),
+            mtu.saturating_sub(tx.expansion() + header_len + DATAGRAM_FRAME_TYPE_VARINT_LEN),
         );
         Ok(min(
             data_len_possible,

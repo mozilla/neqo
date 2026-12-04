@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use neqo_common::{Bytes, Header};
+use neqo_common::{Bytes, Encoder, Header, to_u64};
 use neqo_transport::{
     Connection, DatagramQueueOutcome, DatagramTracking, StreamId, server::ConnectionRef,
     streams::SendGroupId,
@@ -24,7 +24,7 @@ use crate::{
     SessionAcceptAction,
     connection::Http3Connection,
     connection_server::Http3ServerHandler,
-    features::extended_connect,
+    features::extended_connect::{self, connect_udp_session::CONTEXT_ID},
     request_target::RequestTarget,
     server_events::{Http3ServerEvents, StreamHandler},
 };
@@ -109,6 +109,14 @@ pub trait ClientSession {
         id: I,
         now: Instant,
     ) -> Res<DatagramQueueOutcome>;
+
+    /// Returns the current max size of a datagram (i.e. a proxied UDP packet)
+    /// that can be sent on the specified connect-udp session.
+    ///
+    /// # Errors
+    ///
+    /// The function returns `NotAvailable` if datagrams are not enabled.
+    fn connect_udp_max_datagram_size(&self, session_id: StreamId) -> Res<u64>;
 }
 
 impl ClientSession for Http3Client {
@@ -157,6 +165,15 @@ impl ClientSession for Http3Client {
         trace!("connect_udp_send_datagram session:{session_id:?}");
         let (conn, handler) = self.connection_and_handler();
         handler.connect_udp_send_datagram(conn, session_id, buf, id, now)
+    }
+
+    fn connect_udp_max_datagram_size(&self, session_id: StreamId) -> Res<u64> {
+        let datagram_prefix_len =
+            Encoder::varint_len(session_id.as_u64() >> 2) + Encoder::varint_len(CONTEXT_ID);
+        Ok(self
+            .connection()
+            .max_datagram_size()?
+            .saturating_sub(to_u64(datagram_prefix_len)))
     }
 }
 
@@ -463,6 +480,24 @@ impl ServerSession {
     #[must_use]
     pub fn remote_datagram_size(&self) -> u64 {
         self.stream_handler.conn.borrow().remote_datagram_size()
+    }
+
+    /// Returns the current max size of a datagram (i.e. a proxied UDP packet)
+    /// that can be sent on this connect-udp session.
+    ///
+    /// # Errors
+    ///
+    /// The function returns `NotAvailable` if datagrams are not enabled.
+    pub fn max_datagram_size(&self) -> Res<u64> {
+        let datagram_prefix_len =
+            Encoder::varint_len(self.stream_handler.stream_id().as_u64() >> 2)
+                + Encoder::varint_len(CONTEXT_ID);
+        Ok(self
+            .stream_handler
+            .conn
+            .borrow()
+            .max_datagram_size()?
+            .saturating_sub(to_u64(datagram_prefix_len)))
     }
 
     /// Used for testing only.

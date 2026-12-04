@@ -14,7 +14,7 @@ use std::{
 use neqo_common::qlog::Qlog;
 use serde::Serialize;
 
-use crate::{Pmtud, recovery::sent, rtt::RttEstimate, stats::CongestionControlStats};
+use crate::{Pmtud, Stats, recovery::sent, rtt::RttEstimate, stats::CongestionControlStats};
 
 mod classic_cc;
 mod classic_slow_start;
@@ -66,6 +66,9 @@ pub trait CongestionController: Display + Debug {
 
     /// Limit datagrams to the peer's `max_udp_payload_size`; reset cwnd if that lowers the PLPMTU.
     fn set_peer_max_udp_payload(&mut self, peer_max_udp_payload: usize, now: Instant);
+
+    /// Set a fixed PLPMTU; reset cwnd if that lowers it.
+    fn set_plpmtu(&mut self, plpmtu: usize, stats: &mut Stats, now: Instant);
 
     fn on_packets_acked(
         &mut self,
@@ -187,6 +190,10 @@ impl CongestionController for CongestionControlImplementation {
 
     fn set_peer_max_udp_payload(&mut self, peer_max_udp_payload: usize, now: Instant) {
         dispatch!(self.set_peer_max_udp_payload(peer_max_udp_payload, now));
+    }
+
+    fn set_plpmtu(&mut self, plpmtu: usize, stats: &mut Stats, now: Instant) {
+        dispatch!(self.set_plpmtu(plpmtu, stats, now));
     }
 
     fn on_packets_acked(
