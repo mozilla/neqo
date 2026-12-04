@@ -25,7 +25,7 @@ use crate::{
 };
 
 /// The only context ID RFC 9298 defines: the payload is a UDP packet.
-const CONTEXT_ID: u64 = 0;
+pub const CONTEXT_ID: u64 = 0;
 
 #[derive(Debug)]
 pub struct Session {
