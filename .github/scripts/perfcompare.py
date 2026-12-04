@@ -65,6 +65,7 @@ class Cfg:
     perf_opt: str
     server_cpu: int = 0
     client_cpu: int = 1
+    preload: str = ""
 
 
 def _tag(cmd: str) -> str:
@@ -271,7 +272,9 @@ def hyperfine(cfg, scmd, ccmd, name, out_dir, runs, part):
     sched = f"cat /proc/$(cat {run}.pid)/task/*/schedstat > {run}.sched"  # Before `pkill`.
     if "neqo-server" in scmd:  # Unlike the client's, its stats I/O is outside the timed region.
         scmd += f" --stats-file {run}.server.jsonl"
-    server = f"taskset -c {cfg.server_cpu} {ws}/{scmd} & echo $! > {run}.pid;"
+    # Only the timed runs: perf can't symbolize remapped code.
+    preload = f"env LD_PRELOAD={shlex.quote(cfg.preload)} " if cfg.preload else ""
+    server = f"taskset -c {cfg.server_cpu} {preload}{ws}/{scmd} & echo $! > {run}.pid;"
     # Affinity survives fork and exec: pinning hyperfine pins the client it times.
     cmd = [
         *_pin(cfg.client_cpu),
@@ -292,7 +295,7 @@ def hyperfine(cfg, scmd, ccmd, name, out_dir, runs, part):
         f"{server} sleep 0.2; {warmup} {sched}.before && {snapshot}.before",
         "--conclude",
         f"{sched}.after; pkill -9 {tag}; {snapshot}.after",
-        f"{ws}/{ccmd}",
+        f"{preload}{ws}/{ccmd}",
     ]
     before = _counters(*COUNTER_FILES)
     result = sh(cmd, stderr=subprocess.PIPE, text=True)
@@ -557,6 +560,7 @@ def main():
     p.add_argument("--perf-opt", default="record -F2999 --call-graph fp -g")
     p.add_argument("--server-cpu", type=int, default=0, help="CPU to pin the server to")
     p.add_argument("--client-cpu", type=int, default=1, help="CPU to pin the client to")
+    p.add_argument("--preload", default="", help="Library to preload into the timed client and server")
     p.add_argument("--list-units", action="store_true", help="Print the unit names as JSON")
     p.add_argument("--unit", help="Name of the unit to run, one of --list-units")
     p.add_argument("--merge", type=Path, help="Directory holding the per-unit artifacts")
