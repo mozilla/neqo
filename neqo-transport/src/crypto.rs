@@ -523,8 +523,9 @@ impl<'a> ResumptionTokenFields<'a> {
             .encode(self.tls_token);
     }
 
-    /// Decodes a token from [`ConnectionEvent::ResumptionToken`](crate::ConnectionEvent::ResumptionToken),
-    /// or returns `None` if it is malformed.
+    /// Decodes a token from
+    /// [`ConnectionEvent::ResumptionToken`](crate::ConnectionEvent::ResumptionToken), or returns
+    /// `None` if it is malformed.
     #[must_use]
     pub fn decode(token: &'a [u8]) -> Option<Self> {
         let mut dec = Decoder::from(token);
