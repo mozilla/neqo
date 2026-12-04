@@ -15,12 +15,13 @@ use test_fixture::{DEFAULT_ADDR, DEFAULT_ADDR_V4, fixture_init, now};
 
 use super::Connection;
 use crate::{
-    ConnectionParameters, MIN_INITIAL_PACKET_SIZE, Output, Pmtud, Stats, StreamType,
+    ConnectionParameters, Error, MIN_INITIAL_PACKET_SIZE, Output, Pmtud, Stats, StreamType,
     cc::CWND_INITIAL_PKTS,
     connection::tests::{
         DEFAULT_RTT, connect, connect_force_idle, cwnd, default_client, default_server,
         exchange_ticket, fill_stream, new_client, new_client_with_addr, new_server, send_something,
     },
+    pmtud::MAX_FIXED_PLPMTU,
     tparams::{TransportParameter, TransportParameterId::MaxUdpPayloadSize},
 };
 
@@ -440,4 +441,104 @@ fn no_iface_mtu_without_pmtud() {
     let iface_mtu = Stats::default().pmtud_iface_mtu;
     let (client, _) = connected_loopback(ConnectionParameters::default().pmtud(false));
     assert_eq!(client.stats().pmtud_iface_mtu, iface_mtu);
+}
+
+/// A fixed PLPMTU, above the default one.
+const FIXED_PLPMTU: usize = 1300;
+const _: () = assert!(FIXED_PLPMTU > Pmtud::default_plpmtu(DEFAULT_ADDR.ip()));
+
+/// Setting a fixed PLPMTU is refused when PMTUD is enabled, and when the provided value is outside
+/// the valid range.
+#[test]
+fn fixed_plpmtu_invalid() {
+    let mut client = new_client(ConnectionParameters::default().pmtud(true));
+    assert_eq!(
+        client.set_plpmtu(FIXED_PLPMTU, now()),
+        Err(Error::InvalidInput)
+    );
+
+    let mut client = default_client();
+    for plpmtu in [MIN_INITIAL_PACKET_SIZE - 1, MAX_FIXED_PLPMTU + 1] {
+        assert_eq!(client.set_plpmtu(plpmtu, now()), Err(Error::InvalidInput));
+    }
+    assert_eq!(client.plpmtu(), Pmtud::default_plpmtu(DEFAULT_ADDR.ip()));
+
+    // Setting PLPMTU at the limits is allowed
+    for plpmtu in [MIN_INITIAL_PACKET_SIZE, MAX_FIXED_PLPMTU] {
+        assert_eq!(client.set_plpmtu(plpmtu, now()), Ok(()));
+        assert_eq!(client.plpmtu(), plpmtu);
+    }
+}
+
+/// A fixed PLPMTU set right after creating the connection has an effect on the first packet and the
+/// initial congestion window.
+#[test]
+fn fixed_plpmtu_limits_first_flight() {
+    let mut client = default_client();
+    client.set_plpmtu(MIN_INITIAL_PACKET_SIZE, now()).unwrap();
+    let c1 = client.process_output(now()).dgram().unwrap();
+    assert_eq!(c1.len(), MIN_INITIAL_PACKET_SIZE);
+    assert_eq!(cwnd(&client), MIN_INITIAL_PACKET_SIZE * CWND_INITIAL_PKTS);
+}
+
+/// Raising the fixed PLPMTU on an established connection enlarges its datagrams; lowering it
+/// shrinks them again, along with the congestion window.
+#[test]
+fn fixed_plpmtu_raise_and_lower() {
+    let mut client = default_client();
+    let mut server = default_server();
+    client.set_plpmtu(MIN_INITIAL_PACKET_SIZE, now()).unwrap();
+    connect_force_idle(&mut client, &mut server);
+    let stream = client.stream_create(StreamType::UniDi).unwrap();
+
+    client.set_plpmtu(FIXED_PLPMTU, now()).unwrap();
+    assert_eq!(
+        client.stats().pmtud_pmtu,
+        FIXED_PLPMTU + Pmtud::header_size(DEFAULT_ADDR.ip())
+    );
+    let cwnd_before = cwnd(&client);
+    fill_stream(&mut client, stream);
+    let c1 = client.process_output(now()).dgram().unwrap();
+    assert_eq!(c1.len(), FIXED_PLPMTU);
+    // A larger PLPMTU does not grow the congestion window, as with PMTUD.
+    assert_eq!(cwnd(&client), cwnd_before);
+    server.process_input(c1, now());
+    assert_eq!(server.stats().frame_rx.stream, 1);
+
+    // A smaller PLPMTU shrinks the congestion window
+    client.set_plpmtu(MIN_INITIAL_PACKET_SIZE, now()).unwrap();
+    assert_eq!(cwnd(&client), MIN_INITIAL_PACKET_SIZE * CWND_INITIAL_PKTS);
+    let c2 = client.process_output(now()).dgram().unwrap();
+    assert_eq!(c2.len(), MIN_INITIAL_PACKET_SIZE);
+    server.process_input(c2, now());
+    assert_eq!(server.stats().frame_rx.stream, 2);
+}
+
+/// The peer's `max_udp_payload_size` caps a fixed PLPMTU.
+#[test]
+fn fixed_plpmtu_capped_by_peer_max_udp_payload() {
+    let mut client = default_client();
+    let mut server = default_server();
+    limit_udp_payload(&server);
+    connect_force_idle(&mut client, &mut server);
+
+    client.set_plpmtu(FIXED_PLPMTU, now()).unwrap();
+    assert_eq!(client.plpmtu(), PEER_MAX_UDP_PAYLOAD);
+}
+
+/// A path created after setting a fixed PLPMTU inherits it, even when its address family differs.
+#[test]
+fn fixed_plpmtu_new_path() {
+    let mut client = default_client();
+    let mut server = default_server();
+    connect_force_idle(&mut client, &mut server);
+    client.set_plpmtu(FIXED_PLPMTU, now()).unwrap();
+
+    client
+        .migrate(Some(DEFAULT_ADDR_V4), Some(DEFAULT_ADDR_V4), true, now())
+        .unwrap();
+    let c1 = send_something(&mut client, now());
+    assert_eq!(c1.source(), DEFAULT_ADDR_V4);
+    assert_eq!(c1.len(), FIXED_PLPMTU);
+    assert_eq!(client.plpmtu(), FIXED_PLPMTU);
 }

@@ -136,6 +136,11 @@ impl PacketSender {
         self.maybe_update_pacer_mtu();
     }
 
+    pub fn set_plpmtu(&mut self, plpmtu: usize, stats: &mut Stats, now: Instant) {
+        self.cc.set_plpmtu(plpmtu, stats, now);
+        self.maybe_update_pacer_mtu();
+    }
+
     #[must_use]
     pub fn cwnd(&self) -> usize {
         self.cc.cwnd()

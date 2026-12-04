@@ -18,7 +18,8 @@ use neqo_http3::{
     webtransport::ClientSession as _,
 };
 use neqo_transport::{
-    ConnectionParameters, DatagramQueueOutcome, Output, StreamDataLimit, StreamType,
+    ConnectionParameters, DatagramQueueOutcome, MIN_INITIAL_PACKET_SIZE, Output, StreamDataLimit,
+    StreamType,
 };
 use nss::AuthenticationStatus;
 use test_fixture::{
@@ -142,11 +143,13 @@ fn exchange_packets_through_proxy(
     proxy: &mut Http3Server,
     server: &mut Http3Server,
     proxy_session: &ServerSession,
-) {
+) -> usize {
     let connect_udp_session_id = proxy_session.stream_id();
 
     info!("Processing client_inner");
+    let mut largest_inner_dgram = 0;
     while let Some(dgram) = client_inner.process_output(now()).dgram() {
+        largest_inner_dgram = largest_inner_dgram.max(dgram.len());
         _ = client_outer
             .connect_udp_send_datagram(connect_udp_session_id, dgram.as_ref(), None, now())
             .unwrap();
@@ -226,6 +229,7 @@ fn exchange_packets_through_proxy(
         }
     });
     client_inner.process_multiple_input(client_inner_dgrams, now());
+    largest_inner_dgram
 }
 
 fn session_lifecycle(client_closes: bool) {
@@ -330,12 +334,66 @@ fn session_lifecycle_server_closes() {
     session_lifecycle(false);
 }
 
+/// Sends a request body large enough to fill full-size inner packets, and
+/// returns the largest inner datagram forwarded until the server received it.
+fn send_body_through_proxy(
+    client_outer: &mut Http3Client,
+    client_inner: &mut Http3Client,
+    proxy: &mut Http3Server,
+    server: &mut Http3Server,
+    proxy_session: &ServerSession,
+) -> usize {
+    const BODY_LEN: usize = 5_000;
+
+    let stream_id = client_inner
+        .fetch(
+            now(),
+            "POST",
+            &("https", "something.com", "/"),
+            &[],
+            Priority::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        client_inner.send_data(stream_id, &vec![0x42; BODY_LEN], now()),
+        Ok(BODY_LEN)
+    );
+    client_inner.stream_close_send(stream_id, now()).unwrap();
+
+    let mut largest_inner_dgram = 0;
+    let mut received = 0;
+    for _ in 0..100 {
+        for event in server.events() {
+            if let Http3ServerEvent::Data { data, fin, .. } = event {
+                received += data.len();
+                if fin {
+                    assert_eq!(received, BODY_LEN);
+                    return largest_inner_dgram;
+                }
+            }
+        }
+        largest_inner_dgram = largest_inner_dgram.max(exchange_packets_through_proxy(
+            client_outer,
+            client_inner,
+            proxy,
+            server,
+            proxy_session,
+        ));
+    }
+
+    unreachable!()
+}
+
 #[test]
 fn connect_via_proxy() {
     fixture_init();
     neqo_common::log::init(None);
 
+    // A client with the minimum packet size.
+    let inner_plpmtu = MIN_INITIAL_PACKET_SIZE;
     let mut client_inner = default_http3_client();
+    client_inner.set_plpmtu(inner_plpmtu, now()).unwrap();
+
     let mut server = default_http3_server();
 
     let (mut client_outer, mut proxy, proxy_session) = establish_new_session();
@@ -358,14 +416,45 @@ fn connect_via_proxy() {
             needs_auth = false;
         }
 
-        exchange_packets_through_proxy(
+        let largest_inner_dgram = exchange_packets_through_proxy(
             &mut client_outer,
             &mut client_inner,
             &mut proxy,
             &mut server,
             &proxy_session,
         );
+        assert!(largest_inner_dgram <= inner_plpmtu);
     }
+
+    // Set PLPMTU to the outer connection's.
+    let outer_max = usize::try_from(
+        client_outer
+            .connect_udp_max_datagram_size(proxy_session.stream_id())
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        outer_max > MIN_INITIAL_PACKET_SIZE,
+        "the outer connection should allow more than the QUIC minimum"
+    );
+    client_inner.set_plpmtu(outer_max, now()).unwrap();
+
+    let largest_inner_dgram = send_body_through_proxy(
+        &mut client_outer,
+        &mut client_inner,
+        &mut proxy,
+        &mut server,
+        &proxy_session,
+    );
+
+    // The inner connection used all the room the outer one offered, and the
+    // outer connection never had to drop an inner packet for being too big.
+    assert_eq!(largest_inner_dgram, outer_max);
+    assert_eq!(
+        client_outer.transport_stats().datagram_tx.dropped_too_big,
+        0
+    );
+    assert_eq!(client_inner.transport_stats().lost, 0);
 
     client_inner.close(now(), 0, "kthxbye");
 

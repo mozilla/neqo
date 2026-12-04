@@ -5,7 +5,7 @@
 // except according to those terms.
 
 use std::{
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     time::{Duration, Instant},
 };
 
@@ -33,6 +33,12 @@ const MTU_SIZES_V6: &[usize] = &[
 ];
 const _: () = assert!(MTU_SIZES_V4.len() == MTU_SIZES_V6.len());
 const SEARCH_TABLE_LEN: usize = MTU_SIZES_V4.len();
+
+/// The largest PLPMTU that [`Pmtud::set_plpmtu`] accepts.
+pub const MAX_FIXED_PLPMTU: usize = const_min(
+    MTU_SIZES_V4[SEARCH_TABLE_LEN - 1] - Pmtud::header_size(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+    MTU_SIZES_V6[SEARCH_TABLE_LEN - 1] - Pmtud::header_size(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+);
 
 // From https://datatracker.ietf.org/doc/html/rfc8899#section-5.1
 const MAX_PROBES: usize = 3;
@@ -120,6 +126,17 @@ impl Pmtud {
     /// Set the local interface MTU as an upper bound for probing.
     pub const fn set_iface_mtu(&mut self, iface_mtu: usize) {
         self.iface_mtu = iface_mtu;
+    }
+
+    /// Set the PLPMTU, i.e. the maximum UDP payload that can be sent, to a fixed
+    /// value. Only meant for connections with PMTUD disabled.
+    pub fn set_plpmtu(&mut self, plpmtu: usize, stats: &mut Stats, now: Instant) {
+        debug_assert!(plpmtu <= MAX_FIXED_PLPMTU);
+        debug_assert_eq!(self.probe_state, Probe::NotNeeded);
+        let old_mtu = self.plpmtu();
+        self.mtu = plpmtu + self.header_size;
+        stats.pmtud_pmtu = self.mtu;
+        self.qlog_mtu_updated(old_mtu, now);
     }
 
     /// Set the peer's `max_udp_payload_size` as an upper bound for the PLPMTU and probing.

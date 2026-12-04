@@ -18,7 +18,7 @@ use tracing::{debug, info, trace};
 
 use super::CongestionController;
 use crate::{
-    Pmtud,
+    Pmtud, Stats,
     cc::CongestionTrigger::{self, Ecn, Loss},
     packet, qlog,
     recovery::sent,
@@ -237,6 +237,23 @@ impl<S, T> ClassicCongestionController<S, T> {
     pub const fn cwnd_initial(&self) -> usize {
         cwnd_initial(self.pmtud.plpmtu())
     }
+
+    fn on_max_datagram_size_changed(&mut self, old_max_datagram_size: usize, now: Instant) {
+        if self.max_datagram_size() >= old_max_datagram_size {
+            return;
+        }
+
+        // RFC 9002 Section 7.2: reset to the new initial window, but never raise a smaller one.
+        let cwnd = self.cwnd_initial();
+        // A spurious congestion event undo must not restore a window sized for larger datagrams.
+        if let Some(stored) = &mut self.stored {
+            stored.congestion_window = stored.congestion_window.min(cwnd);
+        }
+        if self.current.congestion_window > cwnd {
+            self.current.congestion_window = cwnd;
+            qlog::metrics_updated(&mut self.qlog, [qlog::Metric::CongestionWindow(cwnd)], now);
+        }
+    }
 }
 
 impl<S, T> CongestionController for ClassicCongestionController<S, T>
@@ -281,19 +298,13 @@ where
         let old_max_datagram_size = self.max_datagram_size();
         self.pmtud
             .set_peer_max_udp_payload(peer_max_udp_payload, now);
-        if self.max_datagram_size() >= old_max_datagram_size {
-            return;
-        }
-        // RFC 9002 Section 7.2: reset to the new initial window, but never raise a smaller one.
-        let cwnd = self.cwnd_initial();
-        // A spurious congestion event undo must not restore a window sized for larger datagrams.
-        if let Some(stored) = &mut self.stored {
-            stored.congestion_window = stored.congestion_window.min(cwnd);
-        }
-        if self.current.congestion_window > cwnd {
-            self.current.congestion_window = cwnd;
-            qlog::metrics_updated(&mut self.qlog, [qlog::Metric::CongestionWindow(cwnd)], now);
-        }
+        self.on_max_datagram_size_changed(old_max_datagram_size, now);
+    }
+
+    fn set_plpmtu(&mut self, plpmtu: usize, stats: &mut Stats, now: Instant) {
+        let old_max_datagram_size = self.max_datagram_size();
+        self.pmtud.set_plpmtu(plpmtu, stats, now);
+        self.on_max_datagram_size_changed(old_max_datagram_size, now);
     }
 
     #[expect(

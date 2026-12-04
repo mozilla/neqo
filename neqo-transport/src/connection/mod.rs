@@ -51,6 +51,7 @@ use crate::{
     frame::{CloseError, Frame, FrameEncoder as _, FrameType},
     packet,
     path::{Path, PathRef, Paths},
+    pmtud::MAX_FIXED_PLPMTU,
     qlog,
     quic_datagrams::{DATAGRAM_FRAME_TYPE_VARINT_LEN, QuicDatagrams},
     recovery::{self, SendProfile, sent},
@@ -4191,6 +4192,27 @@ impl Connection {
         tps.remote_handshake()
             .or_else(|| tps.remote_0rtt())
             .is_some_and(|tp| tp.get_empty(ResetStreamAt))
+    }
+
+    /// Set the PLPMTU, i.e. the maximum UDP payload this connection sends, to a fixed value. This
+    /// applies to all current and future paths and can be called at any time.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if PMTUD is enabled for this connection, or if `plpmtu` is invalid
+    /// (below 1200 or larger than an IP packet can carry).
+    pub fn set_plpmtu(&mut self, plpmtu: usize, now: Instant) -> Res<()> {
+        if self.conn_params.pmtud_enabled() {
+            warn!("[{self}] Cannot set a fixed PLPMTU with PMTUD enabled");
+            return Err(Error::InvalidInput);
+        }
+        if !(packet::MIN_INITIAL_PACKET_SIZE..=MAX_FIXED_PLPMTU).contains(&plpmtu) {
+            warn!("[{self}] Invalid PLPMTU {plpmtu}");
+            return Err(Error::InvalidInput);
+        }
+        self.paths
+            .set_plpmtu(plpmtu, &mut self.stats.borrow_mut(), now);
+        Ok(())
     }
 
     /// Returns the current max size of a datagram that can fit into a packet.
