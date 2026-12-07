@@ -189,14 +189,6 @@ impl Pmtud {
         );
     }
 
-    /// Returns the maximum Packetization Layer Path MTU for the configured
-    /// address family. Note that this ignores the interface MTU.
-    #[expect(clippy::missing_panics_doc, reason = "search table is never empty")]
-    #[must_use]
-    pub const fn address_family_max_mtu(&self) -> usize {
-        *self.search_table.last().expect("search table is empty")
-    }
-
     /// Count the PMTUD probes included in `pkts`.
     fn count_probes(pkts: &[sent::Packet]) -> usize {
         pkts.iter().filter(|p| p.is_pmtud_probe()).count()
@@ -325,6 +317,13 @@ impl Pmtud {
     pub const fn default_plpmtu(remote_ip: IpAddr) -> usize {
         let search_table = Self::search_table(remote_ip);
         search_table[0] - Self::header_size(remote_ip)
+    }
+
+    /// Returns the maximum PLPMTU for the given remote IP address.
+    #[must_use]
+    pub const fn max_plpmtu(remote_ip: IpAddr) -> usize {
+        let search_table = Self::search_table(remote_ip);
+        search_table[SEARCH_TABLE_LEN - 1] - Self::header_size(remote_ip)
     }
 }
 
