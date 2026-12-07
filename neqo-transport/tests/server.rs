@@ -17,8 +17,8 @@ use neqo_transport::{
     version,
 };
 use nss::{
-    AllowZeroRtt, AuthenticationStatus, RecordProtectionOps as _, TLS_AES_256_GCM_SHA384,
-    ZeroRttCheckResult, ZeroRttChecker, generate_ech_keys,
+    AllowZeroRtt, RecordProtectionOps as _, TLS_AES_256_GCM_SHA384, ZeroRttCheckResult,
+    ZeroRttChecker, generate_ech_keys,
 };
 use test_fixture::{
     CountingConnectionIdGenerator, assertions, datagram, default_client,
@@ -636,9 +636,8 @@ fn version_negotiation_ignored() {
 /// Version Negotiation packet and the client will use that version.
 #[test]
 fn version_negotiation() {
-    const VN_VERSION: Version = Version::Draft29;
+    const VN_VERSION: Version = Version::Version2;
     assert_ne!(VN_VERSION, Version::default());
-    assert!(!Version::default().is_compatible(VN_VERSION));
 
     let mut server =
         new_server(ConnectionParameters::default().versions(VN_VERSION, vec![VN_VERSION]));
@@ -656,62 +655,6 @@ fn version_negotiation() {
     assert_eq!(sconn.borrow().version(), VN_VERSION);
 }
 
-/// Test that the client can pick a version from a Version Negotiation packet,
-/// which is then subsequently upgraded to a compatible version by the server.
-#[test]
-fn version_negotiation_and_compatible() {
-    const ORIG_VERSION: Version = Version::Draft29;
-    const VN_VERSION: Version = Version::Version1;
-    const COMPAT_VERSION: Version = Version::Version2;
-    assert!(!ORIG_VERSION.is_compatible(VN_VERSION));
-    assert!(!ORIG_VERSION.is_compatible(COMPAT_VERSION));
-    assert!(VN_VERSION.is_compatible(COMPAT_VERSION));
-
-    let mut server = new_server(
-        ConnectionParameters::default().versions(VN_VERSION, vec![COMPAT_VERSION, VN_VERSION]),
-    );
-    // Note that the order of versions at the client only determines what it tries first.
-    // The server will pick between VN_VERSION and COMPAT_VERSION.
-    let mut client = new_client::<CountingConnectionIdGenerator>(
-        ConnectionParameters::default()
-            .versions(ORIG_VERSION, vec![ORIG_VERSION, VN_VERSION, COMPAT_VERSION]),
-    );
-
-    // Run the full exchange so that we can observe the versions in use.
-
-    // Version Negotiation
-    let dgram = client.process_output(now()).dgram();
-    let dgram2 = client.process_output(now()).dgram();
-    assert!(dgram.is_some() && dgram2.is_some());
-    assertions::assert_version(dgram.as_ref().unwrap(), ORIG_VERSION.wire_version());
-    _ = server.process(dgram, now()).dgram();
-    let dgram = server.process(dgram2, now()).dgram();
-    assertions::assert_vn(dgram.as_ref().unwrap());
-    client.process_input(dgram.unwrap(), now());
-
-    let dgram = client.process_output(now()).dgram(); // ClientHello
-    let dgram2 = client.process_output(now()).dgram(); // ClientHello
-    assertions::assert_version(dgram.as_ref().unwrap(), VN_VERSION.wire_version());
-    _ = server.process(dgram, now()).dgram(); // ServerHello...
-    let dgram = server.process(dgram2, now()).dgram(); // ServerHello...
-    assertions::assert_version(dgram.as_ref().unwrap(), COMPAT_VERSION.wire_version());
-    let dgram = client.process(dgram, now()).dgram();
-    let dgram = server.process(dgram, now()).dgram();
-    client.process_input(dgram.unwrap(), now());
-
-    client.authenticated(AuthenticationStatus::Ok, now());
-    let dgram = client.process_output(now()).dgram();
-    assertions::assert_version(dgram.as_ref().unwrap(), COMPAT_VERSION.wire_version());
-    assert_eq!(*client.state(), State::Connected);
-    let dgram = server.process(dgram, now()).dgram(); // ACK + HANDSHAKE_DONE + NST
-    client.process_input(dgram.unwrap(), now());
-    assert_eq!(*client.state(), State::Confirmed);
-
-    let sconn = connected_server(&server);
-    assert_eq!(client.version(), COMPAT_VERSION);
-    assert_eq!(sconn.borrow().version(), COMPAT_VERSION);
-}
-
 /// When a client resumes it remembers the version that the connection last used.
 /// A subsequent connection will use that version, but if it then receives
 /// a version negotiation packet, it should validate based on what it attempted
@@ -721,12 +664,12 @@ fn compatible_upgrade_resumption_and_vn() {
     // Start at v1, compatible upgrade to v2.
     const ORIG_VERSION: Version = Version::Version1;
     const COMPAT_VERSION: Version = Version::Version2;
-    const RESUMPTION_VERSION: Version = Version::Draft29;
+    // The new server only offers the version that the client was originally configured with,
+    // which the client must accept because it attempted the resumed version.
+    const RESUMPTION_VERSION: Version = ORIG_VERSION;
 
-    let client_params = ConnectionParameters::default().versions(
-        ORIG_VERSION,
-        vec![COMPAT_VERSION, ORIG_VERSION, RESUMPTION_VERSION],
-    );
+    let client_params =
+        ConnectionParameters::default().versions(ORIG_VERSION, vec![COMPAT_VERSION, ORIG_VERSION]);
     let mut client = new_client::<CountingConnectionIdGenerator>(client_params.clone());
     assert_eq!(client.version(), ORIG_VERSION);
 

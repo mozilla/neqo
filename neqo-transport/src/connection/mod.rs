@@ -3319,9 +3319,7 @@ impl Connection {
                     Err(Error::VersionNegotiation)
                 }
             }
-        } else if self.reacted_to_vn()
-            || (self.version != Version::Version1 && !self.version.is_draft())
-        {
+        } else if self.reacted_to_vn() || self.version != Version::Version1 {
             info!("[{self}] validate_versions: missing extension");
             Err(Error::VersionNegotiation)
         } else {

@@ -18,8 +18,6 @@ pub enum Version {
     Version2 = 0x6b33_43cf,
     #[default]
     Version1 = 1,
-    #[cfg(feature = "draft-29")]
-    Draft29 = 0xff00_0000 + 29,
 }
 
 impl Version {
@@ -42,16 +40,9 @@ impl Version {
             0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8,
             0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
         ];
-        #[cfg(feature = "draft-29")]
-        const INITIAL_SALT_29_32: &[u8] = &[
-            0xaf, 0xbf, 0xec, 0x28, 0x99, 0x93, 0xd2, 0x4c, 0x9e, 0x97, 0x86, 0xf1, 0x9c, 0x61,
-            0x11, 0xe0, 0x43, 0x90, 0xa8, 0x99,
-        ];
         match self {
             Self::Version2 => INITIAL_SALT_V2,
             Self::Version1 => INITIAL_SALT_V1,
-            #[cfg(feature = "draft-29")]
-            Self::Draft29 => INITIAL_SALT_29_32,
         }
     }
 
@@ -59,8 +50,6 @@ impl Version {
         match self {
             Self::Version2 => "quicv2 ",
             Self::Version1 => "quic ",
-            #[cfg(feature = "draft-29")]
-            Self::Draft29 => "quic ",
         }
     }
 
@@ -75,29 +64,10 @@ impl Version {
             0x81, 0x4c, 0x73, 0x03, 0x0f, 0x25, 0xc7, 0x9d, 0x71, 0xce, 0x87, 0x6e, 0xca, 0x87,
             0x6e, 0x6f, 0xca, 0x8e,
         ];
-        #[cfg(feature = "draft-29")]
-        const RETRY_SECRET_29: &[u8] = &[
-            0x8b, 0x0d, 0x37, 0xeb, 0x85, 0x35, 0x02, 0x2e, 0xbc, 0x8d, 0x76, 0xa2, 0x07, 0xd8,
-            0x0d, 0xf2, 0x26, 0x46, 0xec, 0x06, 0xdc, 0x80, 0x96, 0x42, 0xc3, 0x0a, 0x8b, 0xaa,
-            0x2b, 0xaa, 0xff, 0x4c,
-        ];
         match self {
             Self::Version2 => RETRY_SECRET_V2,
             Self::Version1 => RETRY_SECRET_V1,
-            #[cfg(feature = "draft-29")]
-            Self::Draft29 => RETRY_SECRET_29,
         }
-    }
-
-    #[cfg_attr(
-        not(feature = "draft-29"),
-        expect(clippy::unused_self, reason = "Only used with draft-29 feature.")
-    )]
-    pub(crate) const fn is_draft(self) -> bool {
-        #[cfg(feature = "draft-29")]
-        return matches!(self, Self::Draft29);
-        #[cfg(not(feature = "draft-29"))]
-        false
     }
 
     /// Determine if `self` can be upgraded to `other` compatibly.
@@ -113,12 +83,7 @@ impl Version {
     /// All supported real versions.
     #[must_use]
     pub fn all() -> Vec<Self> {
-        vec![
-            Self::Version2,
-            Self::Version1,
-            #[cfg(feature = "draft-29")]
-            Self::Draft29,
-        ]
+        vec![Self::Version2, Self::Version1]
     }
 
     pub fn compatible<'a, I: IntoIterator<Item = &'a Self>>(
@@ -138,10 +103,6 @@ impl TryFrom<Wire> for Version {
         } else if wire == 0x6b33_43cf {
             Ok(Self::Version2)
         } else {
-            #[cfg(feature = "draft-29")]
-            if wire == 0xff00_0000 + 29 {
-                return Ok(Self::Draft29);
-            }
             Err(Error::VersionNegotiation)
         }
     }
@@ -233,23 +194,5 @@ impl Config {
 impl Default for Config {
     fn default() -> Self {
         Self::new(Version::default(), Version::all())
-    }
-}
-
-#[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod tests {
-    use super::Version;
-
-    #[test]
-    fn version1_is_not_draft() {
-        assert!(!Version::Version1.is_draft());
-    }
-
-    #[cfg(feature = "draft-29")]
-    #[test]
-    fn draft29_is_draft() {
-        assert!(Version::Draft29.is_draft());
-        assert!(!Version::Version1.is_draft());
     }
 }

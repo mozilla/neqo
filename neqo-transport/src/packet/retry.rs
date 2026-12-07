@@ -29,10 +29,6 @@ fn make_aead(version: Version, mode: Mode) -> Aead {
     )
     .expect("can create AEAD")
 }
-#[cfg(feature = "draft-29")]
-thread_local!(static RETRY_AEAD_29_ENC: RefCell<Aead> = RefCell::new(make_aead(Version::Draft29, Mode::Encrypt)));
-#[cfg(feature = "draft-29")]
-thread_local!(static RETRY_AEAD_29_DEC: RefCell<Aead> = RefCell::new(make_aead(Version::Draft29, Mode::Decrypt)));
 thread_local!(static RETRY_AEAD_V1_ENC: RefCell<Aead> = RefCell::new(make_aead(Version::Version1, Mode::Encrypt)));
 thread_local!(static RETRY_AEAD_V1_DEC: RefCell<Aead> = RefCell::new(make_aead(Version::Version1, Mode::Decrypt)));
 thread_local!(static RETRY_AEAD_V2_ENC: RefCell<Aead> = RefCell::new(make_aead(Version::Version2, Mode::Encrypt)));
@@ -48,10 +44,6 @@ where
         (Version::Version2, Mode::Decrypt) => &RETRY_AEAD_V2_DEC,
         (Version::Version1, Mode::Encrypt) => &RETRY_AEAD_V1_ENC,
         (Version::Version1, Mode::Decrypt) => &RETRY_AEAD_V1_DEC,
-        #[cfg(feature = "draft-29")]
-        (Version::Draft29, Mode::Encrypt) => &RETRY_AEAD_29_ENC,
-        #[cfg(feature = "draft-29")]
-        (Version::Draft29, Mode::Decrypt) => &RETRY_AEAD_29_DEC,
     }
     .try_with(|aead| f(&aead.borrow()))
     .map_err(|e| {

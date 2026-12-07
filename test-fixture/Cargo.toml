@@ -16,8 +16,8 @@ workspace = true
 
 [dependencies]
 neqo-common = { path = "../neqo-common", features = ["log-bridge", "test-fixture"] }
-neqo-http3 = { path = "../neqo-http3", default-features = false, features = ["draft-29"] }
-neqo-transport = { path = "../neqo-transport", default-features = false, features = ["draft-29"] }
+neqo-http3 = { path = "../neqo-http3", default-features = false }
+neqo-transport = { path = "../neqo-transport", default-features = false }
 nss = { workspace = true }
 nss-test-fixture = { workspace = true }
 qlog = { workspace = true }
