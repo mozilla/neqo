@@ -435,16 +435,10 @@ impl Http3Connection {
 
     fn send_settings(&mut self, conn: &mut Connection, now: Instant) {
         debug!("[{self}] Send settings");
-        h3_qlog::parameters_set(
-            conn.qlog_mut(),
-            Initiator::Local,
-            &HSettings::from(&self.local_params),
-            None,
-            now,
-        );
-        self.control_stream_local.queue_frame(&HFrame::Settings {
-            settings: HSettings::from(&self.local_params),
-        });
+        let settings = HSettings::from(&self.local_params);
+        h3_qlog::parameters_set(conn.qlog_mut(), Initiator::Local, &settings, None, now);
+        self.control_stream_local
+            .queue_frame(&HFrame::Settings { settings });
         self.control_stream_local.queue_frame(&HFrame::Grease);
     }
 

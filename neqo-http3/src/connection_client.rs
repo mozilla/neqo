@@ -3975,12 +3975,18 @@ mod tests {
         (client, server)
     }
 
-    fn start_with_0rtt_token(mut first: Http3Client) -> (Http3Client, TestServer, ResumptionToken) {
+    fn start_with_0rtt_token(first: Http3Client) -> (Http3Client, TestServer, ResumptionToken) {
+        start_with_0rtt_token_for(first, default_http3_client())
+    }
+
+    /// Like `start_with_0rtt_token`, but resumes using the given (not yet resumed) `client`.
+    fn start_with_0rtt_token_for(
+        mut first: Http3Client,
+        mut client: Http3Client,
+    ) -> (Http3Client, TestServer, ResumptionToken) {
         let mut first_server = TestServer::new();
         connect_with(&mut first, &mut first_server);
         let token = exchange_token(&mut first, &mut first_server.conn);
-
-        let mut client = default_http3_client();
 
         let server = TestServer::new();
 
@@ -4073,20 +4079,12 @@ mod tests {
 
     #[test]
     fn zero_rtt_logs_parameters_set() {
-        // First connection: just to get a resumption token.
-        let (mut client, mut server) = connect();
-        let token = exchange_token(&mut client, &mut server.conn);
-
-        // Second connection: attach the qlog BEFORE enabling resumption.
         let (log, contents) = test_fixture::new_neqo_qlog();
         let mut client = default_http3_client();
         client.set_qlog(log);
-        let mut server = TestServer::new();
-        client
-            .enable_resumption(now(), &token)
-            .expect("Set resumption token");
+        let (mut client, mut server, _) = start_with_0rtt_token_for(default_http3_client(), client);
 
-        // Drive the handshake to completion
+        // Drive the handshake to completion.
         let out = client.process_output(now());
         let out2 = client.process_output(now());
         server.conn.process_input(out.dgram().unwrap(), now());
@@ -4098,17 +4096,7 @@ mod tests {
         drop(server.conn.process(out.dgram(), now()));
 
         // The server now sends its real SETTINGS frame.
-        let control_stream = server.conn.stream_create(StreamType::UniDi).unwrap();
-        let mut enc = Encoder::default();
-        server.settings.encode(&mut enc);
-        server
-            .conn
-            .stream_send(control_stream, CONTROL_STREAM_TYPE)
-            .unwrap();
-        server
-            .conn
-            .stream_send(control_stream, enc.as_ref())
-            .unwrap();
+        server.create_control_stream();
         let out = server.conn.process_output(now());
         client.process(out.dgram(), now());
 
