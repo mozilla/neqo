@@ -23,7 +23,8 @@ use super::{
     super::{CloseReason, Connection, ZeroRttState},
     CountingConnectionIdGenerator, DEFAULT_RTT, Output, assert_error, connect, connect_with_rtt,
     default_client, default_server, drop_flight, exchange_ticket, fill_stream,
-    migration::NewConnectionIds, new_client, new_server, resumed_server, ticket_with_new_token,
+    migration::NewConnectionIds,
+    new_client, new_server, resumed_server, ticket_with_new_token,
 };
 use crate::{
     ConnectionParameters, Error, MIN_INITIAL_PACKET_SIZE, SlowStart, State, StreamDataLimit,
