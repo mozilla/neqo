@@ -7,7 +7,7 @@ permissions:
 
 env:
   # renovate: depName=https://github.com/mstange/samply datasource=git-refs branch=main
-  SAMPLY_REV: a2252a6ef2ec2c9c77337b71644be58c93c7c6a8
+  SAMPLY_REV: dea56099bba34dfc5da4a8c9365d90b6eabffac7
 
 jobs:
   build-samply:

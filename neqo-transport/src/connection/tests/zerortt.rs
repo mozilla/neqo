@@ -6,17 +6,21 @@
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
-use neqo_common::{event::Provider as _, qdebug, to_u64};
-use nss::{AllowZeroRtt, AntiReplay};
-use test_fixture::{assertions, now};
+use neqo_common::{event::Provider as _, to_u64};
+use nss::{Agent, AllowZeroRtt, AntiReplay, constants::TLS_GRP_EC_SECP384R1};
+use test_fixture::{DEFAULT_ALPN, DEFAULT_KEYS, anti_replay, assertions, now};
+use tracing::debug;
 
 use super::{
-    super::Connection, CountingConnectionIdGenerator, Output, connect, default_client,
-    default_server, exchange_ticket, new_server, resumed_server,
+    super::{CloseReason, Connection, ZeroRttState},
+    CountingConnectionIdGenerator, Output, assert_error, connect, default_client, default_server,
+    exchange_ticket,
+    migration::NewConnectionIds,
+    new_server, resumed_server, ticket_with_new_token,
 };
 use crate::{
-    ConnectionParameters, Error, MIN_INITIAL_PACKET_SIZE, StreamDataLimit, StreamType, Version,
-    events::ConnectionEvent,
+    ConnectionParameters, Error, MIN_INITIAL_PACKET_SIZE, State, StreamDataLimit, StreamType,
+    Version, crypto::Epoch, events::ConnectionEvent, packet, tparams::TpZeroRttChecker,
 };
 
 #[test]
@@ -75,8 +79,9 @@ fn zero_rtt_send_recv() {
     let ack_frames = server.stats().frame_tx.ack;
     let server_process_0rtt = server.process(client_0rtt.dgram(), now());
     assert!(server_process_0rtt.dgram().is_some());
-    assert_eq!(server.stats().frame_tx.all(), all_frames + 3);
+    assert_eq!(server.stats().frame_tx.all(), all_frames + 4);
     assert_eq!(server.stats().frame_tx.ack, ack_frames + 1);
+    assert_eq!(server.stats().frame_tx.padding, 1); // In the 1-RTT packet.
 
     let server_stream_id = server
         .events()
@@ -148,8 +153,8 @@ fn resumed_pair_that_rejects_0rtt(max_data: usize) -> (Connection, Connection) {
         .enable_resumption(now(), token)
         .expect("should set token");
     let mut server = Connection::new_server(
-        test_fixture::DEFAULT_KEYS,
-        test_fixture::DEFAULT_ALPN,
+        DEFAULT_KEYS,
+        DEFAULT_ALPN,
         Rc::new(RefCell::new(CountingConnectionIdGenerator::default())),
         ConnectionParameters::default()
             .max_data(to_u64(max_data))
@@ -173,6 +178,11 @@ fn zero_rtt_send_reject() {
             zero_rtt_send_reject_with_max_data(max_data, stream_type);
         }
     }
+}
+
+fn next_pn(client: &Connection, epoch: Epoch) -> packet::Number {
+    let tx = client.crypto.states().tx(client.version(), epoch);
+    tx.unwrap().next_pn()
 }
 
 fn zero_rtt_send_reject_with_max_data(max_data: usize, stream_type: StreamType) {
@@ -208,9 +218,13 @@ fn zero_rtt_send_reject_with_max_data(max_data: usize, stream_type: StreamType) 
     let dgram = server.process(dgram, now()).dgram();
 
     // Client should get a rejection.
-    let client_fin = client.process(dgram, now());
+    let zero_rtt_next_pn = next_pn(&client, Epoch::ZeroRtt);
+    client.process_input(dgram.unwrap(), now());
     let recvd_0rtt_reject = |e| e == ConnectionEvent::ZeroRttRejected;
     assert!(client.events().any(recvd_0rtt_reject));
+    // 1-RTT packet numbers continue from 0-RTT (RFC 9000, Section 12.3).
+    assert_eq!(next_pn(&client, Epoch::ApplicationData), zero_rtt_next_pn);
+    let client_fin = client.process_output(now());
 
     // Server consume client_fin
     let server_ack = server.process(client_fin.dgram(), now());
@@ -294,6 +308,43 @@ fn zero_rtt_reject_after_set_remote_max_streams() {
             .count();
         assert_eq!(opened, 1000, "{st:?}");
     }
+}
+
+/// A `HelloRetryRequest` rejects 0-RTT (RFC 9001, Section 4.6.2).
+#[test]
+fn zero_rtt_send_reject_hello_retry_request() {
+    let mut client = default_client();
+    let mut server = default_server();
+    connect(&mut client, &mut server);
+
+    let token = exchange_ticket(&mut client, &mut server, now());
+    let mut client = default_client();
+    client.enable_resumption(now(), token).unwrap();
+    let mut server = resumed_server(&client);
+    server.set_groups(&[TLS_GRP_EC_SECP384R1]).unwrap(); // No key share, so HelloRetryRequest.
+
+    let stream_id = client.stream_create(StreamType::UniDi).unwrap();
+    client.stream_send(stream_id, &[1]).unwrap();
+    let client_hs = client.process_output(now()).dgram();
+    let client_0rtt = client.process_output(now()).dgram();
+    assert_eq!(client.zero_rtt_state(), ZeroRttState::Sending);
+    let zero_rtt_next_pn = next_pn(&client, Epoch::ZeroRtt);
+
+    _ = server.process(client_hs, now());
+    let server_hrr = server.process(client_0rtt, now()).dgram();
+    let client_hs2 = client.process(server_hrr, now()).dgram();
+    assert_eq!(client.zero_rtt_state(), ZeroRttState::Rejected);
+    let recvd_0rtt_reject = |e| e == ConnectionEvent::ZeroRttRejected;
+    assert!(client.events().any(recvd_0rtt_reject));
+    let res = client.stream_send(stream_id, &[1]);
+    assert_eq!(res, Err(Error::InvalidStreamId));
+
+    let server_hs = server.process(client_hs2, now()).dgram();
+    client.process_input(server_hs.unwrap(), now());
+    // 1-RTT packet numbers continue from 0-RTT (RFC 9000, Section 12.3).
+    assert_eq!(next_pn(&client, Epoch::ApplicationData), zero_rtt_next_pn);
+    connect(&mut client, &mut server);
+    assert!(!client.events().any(recvd_0rtt_reject));
 }
 
 #[test]
@@ -394,7 +445,7 @@ fn zero_rtt_loss_accepted() {
         assertions::assert_coalesced_0rtt(&c0rtt.as_dgram_ref().unwrap()[..]);
 
         // Drop CI/0-RTT a number of times
-        qdebug!("Drop CI/0-RTT {i} extra times");
+        debug!("Drop CI/0-RTT {i} extra times");
         for _ in 0..i {
             now += client.process_output(now).callback();
             ci = client.process_output(now);
@@ -511,4 +562,86 @@ fn zero_rtt_no_time_threshold_loss_detection_before_first_ack() {
     // detection does not yet apply.
     assert!(client.process_output(now).dgram().is_none());
     assert_eq!(client.stats().lost, 0);
+}
+
+/// A `NEW_CONNECTION_ID` frame in 0-RTT can retire the connection ID from the handshake.
+#[test]
+fn zero_rtt_retire_handshake_cid() {
+    let mut client = default_client();
+    let mut server = default_server();
+    connect(&mut client, &mut server);
+
+    let token = exchange_ticket(&mut client, &mut server, now());
+    let mut client = default_client();
+    client
+        .enable_resumption(now(), token)
+        .expect("should set token");
+    let mut server = resumed_server(&client);
+
+    let client_hs = client.process_output(now());
+    let client_hs2 = client.process_output(now());
+    let delay = client.process_output(now()).callback();
+    let client_stream_id = client.stream_create(StreamType::UniDi).unwrap();
+    client.stream_send(client_stream_id, &[1, 2, 3]).unwrap();
+    let cid_gen = Rc::new(RefCell::new(CountingConnectionIdGenerator::default()));
+    let client_0rtt =
+        client.test_write_frames(NewConnectionIds::retire_all(cid_gen), now() + delay);
+
+    server.process_input(client_hs.dgram().unwrap(), now());
+    let server_hs = server.process(client_hs2.dgram(), now());
+    let server_hs2 = server.process_output(now());
+    let new_cid_before = server.stats().frame_rx.new_connection_id;
+    server.process_input(client_0rtt.dgram().unwrap(), now());
+    assert_eq!(
+        server.stats().frame_rx.new_connection_id,
+        new_cid_before + 1
+    );
+    assert_eq!(*server.state(), State::Handshaking);
+
+    client.process_input(server_hs.dgram().unwrap(), now());
+    let client_ack = client.process(server_hs2.dgram(), now());
+    let client_fin = client.process_output(now());
+    server.process_input(client_ack.dgram().unwrap(), now());
+    server.process_input(client_fin.dgram().unwrap(), now());
+    assert_eq!(*server.state(), State::Confirmed);
+
+    let retire_cid_before = server.stats().frame_tx.retire_connection_id;
+    assert!(server.process_output(now()).dgram().is_some());
+    assert_eq!(
+        server.stats().frame_tx.retire_connection_id,
+        retire_cid_before + 2 // The handshake CID and the client's first NEW_CONNECTION_ID.
+    );
+}
+
+/// RFC 9001, Section 4.6.1: a `NewSessionTicket`'s `max_early_data_size` must be 0xffffffff.
+#[test]
+fn zero_rtt_bad_max_early_data_size() {
+    let mut client = default_client();
+    let mut server = default_server();
+    let checker = TpZeroRttChecker::wrap(Rc::clone(&server.tps), AllowZeroRtt {});
+    let Agent::Server(tls) = server.crypto.tls_mut() else {
+        panic!("not a server");
+    };
+    tls.enable_0rtt(&anti_replay(), 1234, checker).unwrap();
+    connect(&mut client, &mut server);
+
+    client.process_input(ticket_with_new_token(&mut server, now()), now());
+    assert_error(&client, &CloseReason::Transport(Error::ProtocolViolation));
+    assert!(client.take_resumption_token(now()).is_none());
+}
+
+#[test]
+fn zero_rtt_disabled_max_early_data_size() {
+    let mut client = default_client();
+    let mut server = Connection::new_server(
+        DEFAULT_KEYS,
+        DEFAULT_ALPN,
+        Rc::new(RefCell::new(CountingConnectionIdGenerator::default())),
+        ConnectionParameters::default(),
+    )
+    .unwrap();
+    connect(&mut client, &mut server);
+
+    let token = exchange_ticket(&mut client, &mut server, now());
+    assert_eq!(token.max_early_data_size(), 0);
 }

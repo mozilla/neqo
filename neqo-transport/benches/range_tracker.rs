@@ -52,7 +52,8 @@ fn coalesce(c: &mut Criterion, count: usize) {
                     black_box(used);
                 }
             },
-            BatchSize::SmallInput,
+            // Each input is up to ~330 KB; batching them leaves the routine reading cold memory.
+            BatchSize::PerIteration,
         );
     });
 }
@@ -131,7 +132,9 @@ fn mark_acked_gap_empty_covered(c: &mut Criterion) {
                 }
                 black_box(rt)
             },
-            BatchSize::SmallInput,
+            // Freeing a whole batch of grown trackers lets glibc trim the heap, so the next
+            // batch would fault its allocations back in while timed.
+            BatchSize::PerIteration,
         );
     });
 }

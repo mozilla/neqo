@@ -9,8 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use neqo_common::{Encoder, qtrace, qwarn};
+use neqo_common::Encoder;
 use test_fixture::now;
+use tracing::{trace, warn};
 
 use super::{
     super::{Connection, ConnectionParameters, IdleTimeout, Output, State},
@@ -19,7 +20,7 @@ use super::{
     send_and_receive, send_something,
 };
 use crate::{
-    CloseReason, Error, packet, recovery,
+    CloseReason, Error, PtoStopReason, packet, recovery,
     stats::FrameStats,
     stream_id::{StreamId, StreamType},
     tparams::{TransportParameter, TransportParameterId},
@@ -83,6 +84,34 @@ fn idle_timeout_custom_both() {
     let mut client = new_client(ConnectionParameters::default().idle_timeout(HIGHER_TIMEOUT));
     let mut server = new_server(ConnectionParameters::default().idle_timeout(LOWER_TIMEOUT));
     test_idle_timeout(&mut client, &mut server, LOWER_TIMEOUT);
+}
+
+#[test]
+fn pto_stop_reason_idle_timeout() {
+    let mut client = default_client();
+    let mut server = default_server();
+    let mut now = connect_rtt_idle(&mut client, &mut server, DEFAULT_RTT);
+
+    // Drop the original packet, then send and drop the PTO probe.
+    drop(send_something(&mut client, now));
+    assert!(
+        client
+            .stats()
+            .pto_stops
+            .iter()
+            .all(|s| s[PtoStopReason::IdleTimeout] == 0)
+    );
+
+    now += client.process_output(now).callback();
+    drop(client.process_output(now).dgram().expect("PTO probe"));
+
+    now += default_timeout();
+    drop(client.process_output(now));
+    assert_eq!(
+        *client.state(),
+        State::Closed(CloseReason::Transport(Error::IdleTimeout))
+    );
+    assert_eq!(client.stats().pto_stops[0][PtoStopReason::IdleTimeout], 1);
 }
 
 #[test]
@@ -280,6 +309,27 @@ fn idle_recv_packet() {
     assert!(matches!(client.state(), State::Closed(_)));
 }
 
+/// A duplicate packet does not restart the idle timer.
+#[test]
+fn idle_recv_duplicate_packet() {
+    let mut client = default_client();
+    let mut server = default_server();
+    connect_force_idle(&mut client, &mut server);
+
+    let mut now = now();
+    let dgram = send_something(&mut server, now);
+    client.process_input(dgram.clone(), now);
+
+    now += default_timeout() / 2;
+    let dups_rx = client.stats().dups_rx;
+    client.process_input(dgram, now);
+    assert_eq!(client.stats().dups_rx, dups_rx + 1);
+
+    now += default_timeout() / 2;
+    drop(client.process_output(now));
+    assert!(matches!(client.state(), State::Closed(_)));
+}
+
 /// Caching packets should not cause the connection to become idle.
 /// This requires a few tricks to keep the connection from going
 /// idle while preventing any progress on the handshake.
@@ -338,7 +388,7 @@ fn idle_caching() {
 
     let end = start + default_timeout() + (AT_LEAST_PTO / 2);
     // Now let the server Initial through, with the CRYPTO frame.
-    qwarn!("client ingests initial, finally");
+    warn!("client ingests initial, finally");
     drop(client.process(Some(server_initial), end));
     maybe_authenticate(&mut client);
     let dgram = client.process_output(end).dgram().unwrap();
@@ -359,7 +409,7 @@ fn create_stream_idle_rtt(
 ) -> (Instant, StreamId) {
     let check_idle = |endpoint: &mut Connection, now: Instant| {
         let delay = endpoint.process_output(now).callback();
-        qtrace!("[{endpoint}] idle timeout {delay:?}");
+        trace!("[{endpoint}] idle timeout {delay:?}");
         if rtt < default_timeout() / 4 {
             assert_eq!(default_timeout(), delay);
         } else {
@@ -643,7 +693,7 @@ fn keep_alive_large_rtt() {
     for endpoint in &mut [client, server] {
         endpoint.stream_keep_alive(stream, true).unwrap();
         let delay = endpoint.process_output(now).callback();
-        qtrace!("[{endpoint}] new delay {delay:?}");
+        trace!("[{endpoint}] new delay {delay:?}");
         assert!(delay > keep_alive_timeout());
         assert!(delay > rtt);
     }
@@ -825,6 +875,8 @@ fn declare_broken_after_max_pto() {
     // The client sends data that never reaches the server: a black hole.
     let mut now = start;
     drop(send_something(&mut client, now));
+    let stops = client.stats().pto_stops;
+    assert!(stops.iter().all(|s| s[PtoStopReason::TooManyPtos] == 0));
 
     // Advance through PTOs, dropping every probe the client emits.
     for _ in 0..=MAX_PTO {
@@ -848,6 +900,10 @@ fn declare_broken_after_max_pto() {
         client.state()
     );
     assert_eq!(client.loss_recovery.pto_count(), MAX_PTO);
+    let stops = client.stats().pto_stops;
+    assert_eq!(stops[MAX_PTO - 1][PtoStopReason::TooManyPtos], 1);
+    assert!(stops.iter().all(|s| s[PtoStopReason::IdleTimeout] == 0));
+    assert!(stops.iter().all(|s| s[PtoStopReason::CloseOther] == 0));
     // The whole point: we gave up well before the idle timeout would have fired.
     assert!(
         now - start < default_timeout(),

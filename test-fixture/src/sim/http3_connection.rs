@@ -13,13 +13,14 @@ use std::{
     time::Instant,
 };
 
-use neqo_common::{Datagram, event::Provider as _, qdebug, qinfo, qtrace};
+use neqo_common::{Datagram, event::Provider as _};
 use neqo_http3::{
     Header, Http3Client, Http3ClientEvent, Http3Parameters, Http3Server, Http3ServerEvent,
     Http3State, Priority,
 };
 use neqo_transport::{ConnectionParameters, Output, RandomConnectionIdGenerator, StreamId};
 use nss::AuthenticationStatus;
+use tracing::{debug, info, trace};
 
 use crate::{
     boxed, http3_client_with_cid_gen, http3_server_with_cid_gen, now,
@@ -124,13 +125,14 @@ impl Node {
     pub fn default_client<I: IntoIterator<Item = Box<dyn Goal>>>(goals: I) -> Self {
         Self::new_client(
             Http3Parameters::default().connection_parameters(
-                // Simulator logic does not work with multi-packet MLKEM crypto flights.
                 // Simulated peer address never resolves, interface MTU is pointless.
-                ConnectionParameters::default()
-                    .mlkem(false)
-                    .pmtud_iface_mtu(false),
+                ConnectionParameters::default().pmtud_iface_mtu(false),
             ),
-            boxed![ReachState::new(Http3State::Connected)],
+            // Also wait for the session ticket, so handling it is part of setup.
+            boxed![
+                ReachState::new(Http3State::Connected),
+                ReceiveResumptionToken
+            ],
             goals,
         )
     }
@@ -138,11 +140,8 @@ impl Node {
     pub fn default_server<I: IntoIterator<Item = Box<dyn Goal>>>(goals: I) -> Self {
         Self::new_server(
             Http3Parameters::default().connection_parameters(
-                // Simulator logic does not work with multi-packet MLKEM crypto flights.
                 // Simulated peer address never resolves, interface MTU is pointless.
-                ConnectionParameters::default()
-                    .mlkem(false)
-                    .pmtud_iface_mtu(false),
+                ConnectionParameters::default().pmtud_iface_mtu(false),
             ),
             boxed![ReachState::new(Http3State::Connected)],
             goals,
@@ -191,7 +190,7 @@ impl sim::Node for Node {
 
             let mut active = false;
             while let Some(e) = self.c.next_event() {
-                qtrace!("[{}] received event {e:?}", self.c);
+                trace!("[{}] received event {e:?}", self.c);
 
                 // Perform authentication automatically.
                 if matches!(e, Event::Client(Http3ClientEvent::AuthenticationNeeded)) {
@@ -211,7 +210,7 @@ impl sim::Node for Node {
             if matches!(res, Output::Datagram(_)) || !active {
                 return res;
             }
-            qdebug!("[{}] no datagram and goal activity, looping", self.c);
+            debug!("[{}] no datagram and goal activity, looping", self.c);
         }
     }
 
@@ -227,11 +226,11 @@ impl sim::Node for Node {
 
     fn print_summary(&self, test_name: &str) {
         match &self.c {
-            Endpoint::Client(c) => qinfo!(
+            Endpoint::Client(c) => info!(
                 "{test_name}: {}",
                 serde_json::to_string(&c.transport_stats()).unwrap()
             ),
-            Endpoint::Server(_) => qinfo!("{test_name}: Server (no stats available on server)"),
+            Endpoint::Server(_) => info!("{test_name}: Server (no stats available on server)"),
         }
     }
 }
@@ -270,6 +269,20 @@ impl Goal for ReachState {
     }
 }
 
+/// A target for a client that is reached once it has processed the server's session ticket.
+#[derive(Debug, Clone, Copy)]
+pub struct ReceiveResumptionToken;
+
+impl Goal for ReceiveResumptionToken {
+    fn handle_event(&mut self, _c: &mut Endpoint, e: &Event, _now: Instant) -> GoalStatus {
+        if matches!(e, Event::Client(Http3ClientEvent::ResumptionToken(_))) {
+            GoalStatus::Done
+        } else {
+            GoalStatus::Waiting
+        }
+    }
+}
+
 /// A target for a connection that involves sending a given amount of data on the indicated stream.
 #[derive(Debug, Clone)]
 pub struct Requests {
@@ -297,7 +310,7 @@ impl Requests {
             let stream_id = match c.fetch(
                 now,
                 "POST",
-                ("https", "something.com", "/"),
+                &("https", "something.com", "/"),
                 &[],
                 Priority::default(),
             ) {
@@ -307,7 +320,7 @@ impl Requests {
                 }
                 Err(e) => panic!("unexpected error from fetch: {e}"),
             };
-            qdebug!("[{c}] made stream {stream_id} for sending");
+            debug!("[{c}] made stream {stream_id} for sending");
             self.remaining.insert(stream_id, self.send_per_request);
             self.amount -= 1;
             self.send(c, stream_id, now);
@@ -326,7 +339,7 @@ impl Requests {
             }
             status = GoalStatus::Active;
             *remaining -= sent;
-            qtrace!("sent {sent} remaining {remaining}");
+            trace!("sent {sent} remaining {remaining}");
             if *remaining == 0 {
                 c.stream_close_send(stream_id, now).unwrap();
                 self.remaining.remove(&stream_id);
@@ -428,7 +441,7 @@ impl Goal for Responses {
                 let remaining = self.remaining.get_mut(&stream_id).unwrap();
 
                 *remaining -= len;
-                qtrace!("received {len} remaining {remaining}");
+                trace!("received {len} remaining {remaining}");
                 if *remaining == 0 {
                     assert!(fin);
                     stream

@@ -12,7 +12,7 @@ use neqo_http3::{
 use neqo_transport::{ConnectionParameters, StreamType};
 use test_fixture::{default_http3_client, exchange_packets, http3_server_with_params, now};
 
-const AUTHORITY: &str = "something.com";
+const AUTHORITY: &str = "something.com:443";
 
 /// Connects a client and a server and discards the server events produced so
 /// far. The server allows a single bidirectional stream, so the client can
@@ -113,7 +113,7 @@ fn classic_connect_via_fetch_panics_in_debug() {
     let res = client.fetch(
         now(),
         "CONNECT",
-        ("https", AUTHORITY, "/"),
+        &("https", AUTHORITY, "/"),
         &[],
         Priority::default(),
     );
@@ -398,4 +398,15 @@ fn classic_connect_is_not_extended_connect_session() {
         client.webtransport_session_protocol(stream_id),
         Err(Error::InvalidStreamId)
     );
+}
+
+#[test]
+fn classic_connect_invalid_header_value() {
+    let (mut client, _server) = connect();
+
+    let headers = [Header::new("x", "a\rb")];
+    let res = client.connect(now(), AUTHORITY, &headers, Priority::default());
+    assert_eq!(res, Err(Error::InvalidInput));
+    let res = client.connect(now(), AUTHORITY, &[], Priority::default());
+    assert_eq!(res.unwrap(), 0);
 }
