@@ -172,7 +172,7 @@ pub struct ConnectionParameters {
     randomize_first_pn: bool,
     /// Whether to send the SCONE transport parameter.
     scone: bool,
-    /// Whether to end padded Initial packets with the SCONE indication.
+    /// Whether to send the SCONE indication in Initial padding.
     scone_padding: bool,
     /// Whether to advertise support for `RESET_STREAM_AT` (reliable stream reset) via the
     /// `reset_stream_at` transport parameter.

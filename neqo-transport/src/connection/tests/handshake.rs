@@ -1926,7 +1926,8 @@ fn zero_rtt_with_ech() {
     assert!(server.tls_info().unwrap().early_data_accepted());
 }
 
-fn scone(enable: bool) {
+/// Inbound SCONE packets generate `SconeUpdated` events regardless of either parameter.
+fn scone(scone: bool, scone_padding: bool) {
     const PERIOD: Duration = crate::scone::Scone::PERIOD;
 
     fn add_scone(d: &Datagram, signal: u8) -> Datagram {
@@ -1940,40 +1941,21 @@ fn scone(enable: bool) {
     let got_scone = |e| matches!(e, ConnectionEvent::SconeUpdated(_));
 
     // This test needs to keep connections alive long past the default idle timeout.
-    let mut client = new_client(
-        ConnectionParameters::default()
-            .idle_timeout(PERIOD * 10)
-            .scone(enable)
-            .scone_padding(enable),
-    );
-    let mut server = new_server(
-        ConnectionParameters::default()
-            .idle_timeout(PERIOD * 10)
-            .scone(enable)
-            .scone_padding(enable),
-    );
+    let params = ConnectionParameters::default()
+        .idle_timeout(PERIOD * 10)
+        .scone(scone)
+        .scone_padding(scone_padding);
+    let mut client = new_client(params.clone());
+    let mut server = new_server(params);
     let mut now = now();
 
     let ci = client.process_output(now).dgram().unwrap();
-    let ci_len = ci.len();
-    if enable {
-        assert_eq!(
-            &ci[ci_len - Connection::SCONE_INDICATION.len()..],
-            Connection::SCONE_INDICATION,
-            "Client should send indication"
-        );
-    } else {
-        assert_ne!(
-            &ci[ci_len - Connection::SCONE_INDICATION.len()..],
-            Connection::SCONE_INDICATION,
-            "Client should not send indication when SCONE is disabled"
-        );
-    }
+    assert_eq!(ci.ends_with(Connection::SCONE_INDICATION), scone_padding);
     server.process_input(ci, now);
 
     connect(&mut client, &mut server);
-    assert_eq!(client.tps.borrow_mut().remote().get_empty(Scone), enable);
-    assert_eq!(server.tps.borrow_mut().remote().get_empty(Scone), enable);
+    assert_eq!(client.tps.borrow_mut().remote().get_empty(Scone), scone);
+    assert_eq!(server.tps.borrow_mut().remote().get_empty(Scone), scone);
 
     let client_stats = client.stats();
     let server_stats = server.stats();
@@ -2035,16 +2017,22 @@ fn scone(enable: bool) {
 
 #[test]
 fn scone_enabled() {
-    scone(true);
+    scone(true, true);
 }
 
-/// With the connection parameter disabled, the client does not send the SCONE
-/// indicator in Initial padding and does not advertise the SCONE transport
-/// parameter. Inbound SCONE packets are still tolerated but do not generate
-/// `SconeUpdated` events, since neither peer has negotiated the feature.
 #[test]
 fn scone_disabled() {
-    scone(false);
+    scone(false, false);
+}
+
+#[test]
+fn scone_without_padding() {
+    scone(true, false);
+}
+
+#[test]
+fn scone_padding_only() {
+    scone(false, true);
 }
 
 /// RFC 9287 Section 3.1 states: "A server MUST NOT remember that a client negotiated
