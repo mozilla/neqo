@@ -12,6 +12,7 @@
 
 use std::{
     cell::RefCell,
+    collections::HashSet,
     mem,
     net::{IpAddr, Ipv6Addr, SocketAddr},
     rc::Rc,
@@ -29,7 +30,9 @@ use nss::{
 use test_fixture::datagram;
 use test_fixture::{
     DEFAULT_ADDR,
-    assertions::{assert_coalesced_0rtt, assert_handshake, assert_initial, assert_version},
+    assertions::{
+        assert_coalesced_0rtt, assert_handshake, assert_initial, assert_version, is_initial,
+    },
     damage_ech_config, fixture_init,
     header_protection::{decode_initial_header, rewrite_initial},
     now, split_datagram, strip_padding,
@@ -55,6 +58,7 @@ use crate::{
     frame::FrameType,
     packet,
     quic_datagrams::DATAGRAM_FRAME_TYPE_VARINT_LEN,
+    recovery::MAX_PTO_PACKET_COUNT,
     server::ValidateAddress,
     stats::FrameStats,
     streams::SendGroupId,
@@ -1730,15 +1734,14 @@ fn server_initial_retransmits_identical() {
 /// PTOs count against the anti-amplification limit (RFC 9002, Section 6.2.2.1).
 #[test]
 fn server_pto_respects_amplification_limit() {
-    let mut now = now();
+    let start = now();
+    let mut now = start;
     let mut client = default_client();
     let mut server = new_server(ConnectionParameters::default().pacing(false));
     let c1 = client.process_output(now).dgram().unwrap();
     let c2 = client.process_output(now).dgram().unwrap();
-    // Discarded datagrams count too (RFC 9000, Section 8.1); this leaves PTO 3 short of two.
-    let junk = Datagram::new(c1.source(), c1.destination(), c1.tos(), &c1[..400]);
-    let budget = 3 * (c1.len() + c2.len() + junk.len());
-    for d in [c1, c2, junk] {
+    let received = c1.len() + c2.len();
+    for d in [c1.clone(), c2] {
         server.process_input(d, now);
     }
 
@@ -1755,10 +1758,22 @@ fn server_pto_respects_amplification_limit() {
 
     let (first, mut timer) = send(&mut server, now);
     assert_eq!((first.len(), timer), (2, pto));
-    for _ in 0..2 {
+    // PTOs that send only full probes, before the last one.
+    let full_ptos = 2;
+    let spent = first.iter().sum::<usize>() + (MAX_PTO_PACKET_COUNT * full_ptos + 1) * mtu;
+    // Discarded datagrams count too (RFC 9000, Section 8.1); this leaves the last PTO short of a
+    // second full probe.
+    let junk_len = (spent + mtu / 2).div_ceil(3) - received;
+    let junk = Datagram::new(c1.source(), c1.destination(), c1.tos(), &c1[..junk_len]);
+    let budget = 3 * (received + junk.len());
+    server.process_input(junk, now);
+    for _ in 0..full_ptos {
         now += timer;
         timer *= 2;
-        assert_eq!(send(&mut server, now), (vec![mtu, mtu], timer));
+        assert_eq!(
+            send(&mut server, now),
+            (vec![mtu; MAX_PTO_PACKET_COUNT], timer)
+        );
     }
     now += timer;
 
@@ -1767,14 +1782,14 @@ fn server_pto_respects_amplification_limit() {
     let Output::Callback(timer) = drain(&mut server, &mut now, |d, _| last.push(d)) else {
         panic!("the server should have a timer");
     };
-    let rest = budget - first.iter().sum::<usize>() - 5 * mtu;
+    let rest = budget - spent;
     assert_eq!(
         last.iter().map(Datagram::len).collect::<Vec<_>>(),
         vec![mtu, rest]
     );
     assert_handshake(&last[1]);
     // Amplification-limited, so only the idle timer is left.
-    assert_eq!(timer + 7 * pto, server.conn_params.get_idle_timeout());
+    assert_eq!(timer + (now - start), server.conn_params.get_idle_timeout());
 }
 
 /// An overdue PTO does not fire while amplification-limited (RFC 9002, Section 6.2.2.1).
@@ -2033,6 +2048,51 @@ fn scone_without_padding() {
 #[test]
 fn scone_padding_only() {
     scone(false, true);
+}
+
+/// The SCONE indication fits after packets coalesced with an Initial.
+#[test]
+fn scone_padding_coalesced() {
+    let mut client = new_client(ConnectionParameters::default().mlkem(false));
+    let mut server = default_server();
+    // A large Handshake packet fills the rest of the datagram.
+    let big = TransportParameter::Bytes(vec![0; Pmtud::default_plpmtu(DEFAULT_ADDR.ip())]);
+    server
+        .set_local_tparam(TestTransportParameter, big)
+        .unwrap();
+    let ci = client.process_output(now()).dgram();
+    let si = server.process(ci, now()).dgram().unwrap();
+    let (initial, handshake) = split_datagram(&si);
+    assert_initial(&initial, false);
+    assert_handshake(&handshake.unwrap());
+    assert!(si.ends_with(Connection::SCONE_INDICATION));
+}
+
+/// Every padded datagram with an Initial ends with the SCONE indication, from both peers.
+fn scone_padding_handshake(mlkem: bool) {
+    let mut client = new_client(ConnectionParameters::default().mlkem(mlkem));
+    let mut server = default_server();
+    let mut senders = HashSet::new();
+    handshake_with_modifier(&mut client, &mut server, now(), DEFAULT_RTT, |d| {
+        if is_initial(&d, false) && strip_padding(d.clone()).len() < d.len() {
+            assert!(d.ends_with(Connection::SCONE_INDICATION));
+            let mut dec = Decoder::from(&d[5..]); // After the type and version.
+            dec.skip_vec(1); // Destination Connection ID.
+            senders.insert(dec.decode_vec(1).unwrap().to_vec()); // Source Connection ID.
+        }
+        Some(d)
+    });
+    assert_eq!(senders.len(), 2);
+}
+
+#[test]
+fn scone_padding_handshake_mlkem() {
+    scone_padding_handshake(true);
+}
+
+#[test]
+fn scone_padding_handshake_no_mlkem() {
+    scone_padding_handshake(false);
 }
 
 /// RFC 9287 Section 3.1 states: "A server MUST NOT remember that a client negotiated

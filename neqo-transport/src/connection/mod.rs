@@ -2875,14 +2875,14 @@ impl Connection {
                 Some(path.borrow().pmtud().probe_size())
             } else {
                 profile.limit().checked_sub(
-                    if space == PacketNumberSpace::Initial
+                    if (space == PacketNumberSpace::Initial || initial_sent.is_some())
+                        && packet::Type::from(epoch).is_long()
                         && self.conn_params.scone_padding_enabled()
                     {
-                        // Reserve some space for the SCONE indication in an Initial.
+                        // Reserve some space for the SCONE indication in an Initial and in any
+                        // long header packets coalesced after it.
                         // This reduces the amount available for building the packet,
                         // but we'll pad to `profile.limit()` when padding.
-                        // This will not reserve space for the indication if packets
-                        // are coalesced (with Handshake or 0-RTT). That's too bad.
                         Self::SCONE_INDICATION.len()
                     } else {
                         0
