@@ -761,14 +761,14 @@ fn zero_rtt_saved_ack_for_earlier_packet() {
     assert_eq!(client.stats().cc.search_first_rtt, Some(SAVED_ACK_RTT));
 }
 
-/// An ACK in a saved 1-RTT packet for a 0-RTT packet acknowledges an unsent packet if 0-RTT is
-/// rejected.
+/// An ACK in a saved 1-RTT packet for a packet that was sent after that packet arrived
+/// acknowledges an unsent packet, also if 0-RTT is rejected.
 #[test]
 fn zero_rtt_saved_ack_after_reject() {
     let (mut client, mut server) = resumed_pair_that_rejects_0rtt(0);
     let stream = client.stream_create(StreamType::UniDi).unwrap();
     fill_stream(&mut client, stream);
-    deliver_saved_ack(&mut client, &mut server, now(), DEFAULT_RTT, |pn| pn - 1);
+    deliver_saved_ack(&mut client, &mut server, now(), DEFAULT_RTT, |pn| pn);
     assert_error(&client, &CloseReason::Transport(Error::AckedUnsentPacket));
 }
 
