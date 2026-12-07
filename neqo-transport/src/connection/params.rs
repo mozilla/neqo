@@ -172,6 +172,8 @@ pub struct ConnectionParameters {
     randomize_first_pn: bool,
     /// Whether to send the SCONE transport parameter.
     scone: bool,
+    /// Whether to end padded Initial packets with the SCONE indication.
+    scone_padding: bool,
     /// Whether to advertise support for `RESET_STREAM_AT` (reliable stream reset) via the
     /// `reset_stream_at` transport parameter.
     reliable_stream_reset: bool,
@@ -212,6 +214,7 @@ impl Default for ConnectionParameters {
             mlkem: true,
             randomize_first_pn: true,
             scone: false,
+            scone_padding: true,
             reliable_stream_reset: true,
             spurious_recovery: true,
             abe: true,
@@ -527,6 +530,17 @@ impl ConnectionParameters {
     }
 
     #[must_use]
+    pub const fn scone_padding_enabled(&self) -> bool {
+        self.scone_padding
+    }
+
+    #[must_use]
+    pub const fn scone_padding(mut self, scone_padding: bool) -> Self {
+        self.scone_padding = scone_padding;
+        self
+    }
+
+    #[must_use]
     pub const fn reliable_stream_reset_enabled(&self) -> bool {
         self.reliable_stream_reset
     }
@@ -674,6 +688,16 @@ mod tests {
         // Default is false; verify builder can toggle it.
         assert!(!ConnectionParameters::default().scone_enabled());
         assert!(ConnectionParameters::default().scone(true).scone_enabled());
+    }
+
+    #[test]
+    fn scone_padding_enabled() {
+        assert!(ConnectionParameters::default().scone_padding_enabled());
+        assert!(
+            !ConnectionParameters::default()
+                .scone_padding(false)
+                .scone_padding_enabled()
+        );
     }
 
     #[test]

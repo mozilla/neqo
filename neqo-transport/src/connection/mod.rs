@@ -2875,7 +2875,9 @@ impl Connection {
                 Some(path.borrow().pmtud().probe_size())
             } else {
                 profile.limit().checked_sub(
-                    if space == PacketNumberSpace::Initial && self.conn_params.scone_enabled() {
+                    if space == PacketNumberSpace::Initial
+                        && self.conn_params.scone_padding_enabled()
+                    {
                         // Reserve some space for the SCONE indication in an Initial.
                         // This reduces the amount available for building the packet,
                         // but we'll pad to `profile.limit()` when padding.
@@ -3055,7 +3057,7 @@ impl Connection {
         );
         let pad_amount = profile.limit() - encoder.len();
         initial.track_padding(pad_amount);
-        if self.conn_params.scone_enabled() {
+        if self.conn_params.scone_padding_enabled() {
             // This ensures that the last bytes are a SCONE indication, if there is enough space.
             // This is not tracked, other than for congestion control (above)
             if pad_amount >= Self::SCONE_INDICATION.len() {
