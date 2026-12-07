@@ -2726,7 +2726,7 @@ impl Connection {
     ) -> Res<SendOptionBatch> {
         let packet_tos = path.borrow().tos();
         let mut send_buffer = self.recycled_buffer.take();
-        let mut max_datagram_size = None;
+        let mut max_datagram_size: Option<NonZeroUsize> = None;
         let mut num_datagrams = 0;
         let mtu = path.borrow().plpmtu();
         let address_family_max_mtu = path.borrow().pmtud().address_family_max_mtu();
@@ -2756,7 +2756,7 @@ impl Connection {
                 // the batch are each `datagram_size` large. The next datagram
                 // can be up to `mtu` large. Break in case the next could be
                 // larger than the ones already in the batch.
-                datagram_size < mtu
+                datagram_size.get() < mtu
                 // GSO allows total datagram batch size up to the address family
                 // max MTU. If the next datagram could exceed that limit, break.
                 //
@@ -2781,7 +2781,9 @@ impl Connection {
                         "MTU does not change within batch"
                     );
                     num_datagrams += 1;
-                    let datagram_size = send_buffer.len() - send_buffer_len_before;
+                    let datagram_size =
+                        NonZeroUsize::new(send_buffer.len() - send_buffer_len_before)
+                            .ok_or(Error::Internal)?;
                     let max_datagram_size = *max_datagram_size.get_or_insert(datagram_size);
 
                     // GSO requires that all datagrams in a batch are of equal
