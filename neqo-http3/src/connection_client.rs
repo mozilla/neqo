@@ -499,6 +499,7 @@ impl Http3Client {
     /// H3 settings. Use as a fallback when the `ResumptionToken` event has not
     /// fired before the connection closes (e.g., `NEW_TOKEN` never arrived).
     pub fn take_resumption_token(&mut self, now: Instant) -> Option<ResumptionToken> {
+        self.base_handler.get_settings()?; // Taking the ticket before the server's SETTINGS arrive would lose it.
         let transport_token = self.conn.take_resumption_token(now)?;
         self.encode_resumption_token(&transport_token)
     }
@@ -1604,7 +1605,10 @@ mod tests {
         connect_only_transport_with(client, server);
 
         send_and_receive_client_settings(client, server);
+        send_and_receive_server_settings(client, server);
+    }
 
+    fn send_and_receive_server_settings(client: &mut Http3Client, server: &mut TestServer) {
         server.create_control_stream();
 
         server.create_qpack_streams();
@@ -3968,6 +3972,19 @@ mod tests {
                 }
             })
             .unwrap()
+    }
+
+    #[test]
+    fn take_resumption_token_waits_for_settings() {
+        let (mut client, mut server) = connect_only_transport();
+        server.conn.send_ticket(now(), &[]).unwrap();
+        let out = server.conn.process_output(now());
+        client.process_input(out.dgram().unwrap(), now());
+        assert!(client.take_resumption_token(now()).is_none());
+
+        send_and_receive_client_settings(&mut client, &mut server);
+        send_and_receive_server_settings(&mut client, &mut server);
+        assert!(client.take_resumption_token(now()).is_some());
     }
 
     fn start_with_0rtt() -> (Http3Client, TestServer) {
