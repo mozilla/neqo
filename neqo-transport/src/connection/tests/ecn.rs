@@ -319,6 +319,43 @@ fn disables_on_all_ce() {
     assert_ecn_disabled(client_pkt.tos());
 }
 
+#[test]
+fn capable_stays_enabled_on_all_ce() {
+    let now = now();
+    let mut client = default_client();
+    let mut server = default_server();
+    connect_force_idle(&mut client, &mut server);
+
+    for _ in 0..ecn::TEST_COUNT {
+        let ack = send_and_receive(&mut client, &mut server, now);
+        client.process_input(ack.unwrap(), now);
+    }
+    assert_eq!(
+        client.stats().ecn_path_validation[ecn::ValidationOutcome::Capable],
+        1
+    );
+
+    // Once Capable, receiving CE marks past the validation threshold does not disable ECN.
+    for _ in 0..=ecn::TEST_COUNT {
+        if let Some(ack) = send_with_modifier_and_receive(&mut client, &mut server, now, ce) {
+            client.process_input(ack, now);
+        }
+    }
+
+    assert_eq!(
+        client.stats().ecn_path_validation[ecn::ValidationOutcome::Capable],
+        1
+    );
+    assert_eq!(
+        client.stats().ecn_path_validation
+            [ecn::ValidationOutcome::NotCapable(ecn::ValidationError::AlwaysCe)],
+        0
+    );
+
+    let client_pkt = send_something(&mut client, now);
+    assert_ecn_enabled(client_pkt.tos());
+}
+
 /// This function performs a handshake over a path that modifies packets via `orig_path_modifier`.
 /// It then sends `burst` packets on that path, and then migrates to a new path that
 /// modifies packets via `new_path_modifier`.  It sends `burst` packets on the new path.
@@ -500,8 +537,8 @@ fn ecn_migration_noop_remark_data() {
 fn ecn_migration_noop_ce_data() {
     let (before, after, migrated) = migration_with_modifiers(identity, ce, false, ecn::TEST_COUNT);
     assert_ecn_enabled(before); // ECN validation concludes before migration.
-    // Fewer than TEST_COUNT CE-marked probes reach the server on the new path (and old-path
-    // ECT(0) marks are still acknowledged), so ECN remains enabled.
+    // Old-path ECT(0) marks are acknowledged after migration, so ECN becomes Capable and remains
+    // enabled.
     assert_ecn_enabled(after);
     assert!(migrated);
 }
@@ -546,8 +583,8 @@ fn ecn_migration_bleach_remark_data() {
 fn ecn_migration_bleach_ce_data() {
     let (before, after, migrated) = migration_with_modifiers(bleach, ce, false, ecn::TEST_COUNT);
     assert_ecn_disabled(before); // ECN validation fails before migration due to bleaching.
-    // Only 9 of TEST_COUNT CE-marked probes reach the server after migration, so ECN stays
-    // enabled.
+    // Only 9 of TEST_COUNT CE-marked probes reach the server after migration, so ECN is
+    // ConditionallyCapable and remains enabled.
     assert_ecn_enabled(after);
     assert!(migrated);
 }
@@ -593,8 +630,8 @@ fn ecn_migration_remark_remark_data() {
 fn ecn_migration_remark_ce_data() {
     let (before, after, migrated) = migration_with_modifiers(remark, ce, false, ecn::TEST_COUNT);
     assert_ecn_disabled(before); // ECN validation fails before migration due to remarking.
-    // Only 9 of TEST_COUNT CE-marked probes reach the server after migration, so ECN stays
-    // enabled.
+    // Only 9 of TEST_COUNT CE-marked probes reach the server after migration, so ECN is
+    // ConditionallyCapable and remains enabled.
     assert_ecn_enabled(after);
     assert!(migrated);
 }
@@ -636,8 +673,8 @@ fn ecn_migration_ce_remark_data() {
 fn ecn_migration_ce_ce_data() {
     let (before, after, migrated) = migration_with_modifiers(ce, ce, false, ecn::TEST_COUNT);
     assert_ecn_disabled(before); // ECN validation fails before migration due to all CE marks.
-    // Only 9 of TEST_COUNT CE-marked probes reach the server after migration, so ECN stays
-    // enabled.
+    // Only 9 of TEST_COUNT CE-marked probes reach the server after migration, so ECN is
+    // ConditionallyCapable and remains enabled.
     assert_ecn_enabled(after);
     assert!(migrated);
 }

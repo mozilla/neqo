@@ -22,6 +22,10 @@ pub(crate) const TEST_COUNT: usize = 10;
 /// times.
 const TEST_COUNT_INITIAL_PHASE: usize = 3;
 
+/// The number of CE-marked packets acknowledged without any ECT(0) mark before ECN validation
+/// fails with [`ValidationError::AlwaysCe`].
+const CE_LIMIT: u64 = to_u64(TEST_COUNT);
+
 /// The state information related to testing a path for ECN capability.
 /// See RFC9000, Appendix A.4.
 #[derive(Debug, PartialEq, Clone, Copy, Default)]
@@ -39,6 +43,9 @@ enum ValidationState {
     },
     /// The validation test has concluded but the path's ECN capability is not yet known.
     Unknown,
+    /// ECN counts were valid and ECT(0)-marked packets were acknowledged, but every newly
+    /// acknowledged mark so far was CE, so capability is not yet confirmed.
+    ConditionallyCapable { ce_count: u64 },
     /// The path is known to **not** be ECN capable.
     Failed(ValidationError),
     /// The path is known to be ECN capable.
@@ -50,12 +57,18 @@ impl ValidationState {
         let old = std::mem::replace(self, new);
 
         match old {
-            Self::NotStarted | Self::Testing { .. } | Self::Unknown => {}
+            Self::NotStarted
+            | Self::Testing { .. }
+            | Self::Unknown
+            | Self::ConditionallyCapable { .. } => {}
             Self::Failed(_) => debug_assert!(false, "Failed is a terminal state"),
             Self::Capable => stats.ecn_path_validation[ValidationOutcome::Capable] -= 1,
         }
         match new {
-            Self::NotStarted | Self::Testing { .. } | Self::Unknown => {}
+            Self::NotStarted
+            | Self::Testing { .. }
+            | Self::Unknown
+            | Self::ConditionallyCapable { .. } => {}
             Self::Failed(error) => {
                 stats.ecn_path_validation[ValidationOutcome::NotCapable(error)] += 1;
             }
@@ -182,9 +195,6 @@ pub(crate) struct Info {
 
     /// The ECN counts from the last ACK frame that increased `largest_acked`.
     baseline: Count,
-
-    /// The number of consecutive CE-marked packets acknowledged without an ECT(0) mark.
-    consecutive_ce: u64,
 }
 
 impl Info {
@@ -246,8 +256,10 @@ impl Info {
 
         self.validate_ack_ecn_and_update(acked_packets, ack_ecn, stats);
 
-        matches!(self.state, ValidationState::Capable)
-            && (self.baseline - prev_baseline)[Ecn::Ce] > 0
+        matches!(
+            self.state,
+            ValidationState::Capable | ValidationState::ConditionallyCapable { .. }
+        ) && (self.baseline - prev_baseline)[Ecn::Ce] > 0
     }
 
     /// An [`Ecn::Ect0`] marked packet has been acked.
@@ -305,7 +317,9 @@ impl Info {
             ValidationState::NotStarted
             | ValidationState::Testing { .. }
             | ValidationState::Failed(_) => return,
-            ValidationState::Unknown | ValidationState::Capable => {}
+            ValidationState::Unknown
+            | ValidationState::ConditionallyCapable { .. }
+            | ValidationState::Capable => {}
         }
         self.largest_acked = largest_acked.pn();
 
@@ -344,21 +358,34 @@ impl Info {
             info!("ECN validation failed, ACK counted ECT(1) marks that were never sent");
             self.disable_ecn(stats, ValidationError::ReceivedUnsentECT1);
         } else {
-            if ecn_diff[Ecn::Ect0] > 0 {
-                self.consecutive_ce = 0;
-            } else {
-                self.consecutive_ce = self.consecutive_ce.saturating_add(ecn_diff[Ecn::Ce]);
-            }
-
-            if self.consecutive_ce >= to_u64(TEST_COUNT) {
-                info!(
-                    "ECN validation failed, last {} ECN-marked packets were all CE",
-                    self.consecutive_ce
-                );
-                self.disable_ecn(stats, ValidationError::AlwaysCe);
-            } else if self.state != ValidationState::Capable && newly_acked_sent_with_ect0 > 0 {
-                info!("ECN validation succeeded, path is capable");
-                self.state.set(ValidationState::Capable, stats);
+            let ce_count = match self.state {
+                ValidationState::Unknown if newly_acked_sent_with_ect0 > 0 => Some(0),
+                ValidationState::ConditionallyCapable { ce_count } => Some(ce_count),
+                ValidationState::NotStarted
+                | ValidationState::Testing { .. }
+                | ValidationState::Unknown
+                | ValidationState::Capable
+                | ValidationState::Failed(_) => None,
+            };
+            if let Some(ce_count) = ce_count {
+                if ecn_diff[Ecn::Ect0] > 0 {
+                    info!("ECN validation succeeded, path is capable");
+                    self.state.set(ValidationState::Capable, stats);
+                } else {
+                    let ce_count = ce_count.saturating_add(ecn_diff[Ecn::Ce]);
+                    if ce_count >= CE_LIMIT {
+                        info!(
+                            "ECN validation failed, all {ce_count} acknowledged ECN-marked packets were CE"
+                        );
+                        self.disable_ecn(stats, ValidationError::AlwaysCe);
+                    } else {
+                        debug!(
+                            "ECN validation conditionally capable, {ce_count} CE-marked packets acknowledged"
+                        );
+                        self.state
+                            .set(ValidationState::ConditionallyCapable { ce_count }, stats);
+                    }
+                }
             }
         }
         self.baseline = ack_ecn;
@@ -366,7 +393,9 @@ impl Info {
 
     pub(crate) const fn is_marking(&self) -> bool {
         match self.state {
-            ValidationState::Testing { .. } | ValidationState::Capable => true,
+            ValidationState::Testing { .. }
+            | ValidationState::ConditionallyCapable { .. }
+            | ValidationState::Capable => true,
             ValidationState::NotStarted | ValidationState::Failed(_) | ValidationState::Unknown => {
                 false
             }
@@ -386,10 +415,12 @@ impl Info {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use neqo_common::{Ecn, to_u64};
+    use neqo_common::Ecn;
     use test_fixture::now;
 
-    use super::{Count, Info, TEST_COUNT, ValidationError, ValidationOutcome, ValidationState};
+    use super::{
+        CE_LIMIT, Count, Info, TEST_COUNT, ValidationError, ValidationOutcome, ValidationState,
+    };
     use crate::{
         packet,
         recovery::{
@@ -497,11 +528,80 @@ mod tests {
     }
 
     #[test]
-    fn all_ce_during_validation_fails() {
+    fn conditionally_capable_on_ce_below_limit() {
         let (mut info, mut stats) = make_unknown_info();
+        let ce_count = CE_LIMIT - 1;
+
         let ce_received = info.on_packets_acked(
-            &[make_marked_packet(10)],
-            Some(&Count::new(0, 0, 0, to_u64(TEST_COUNT))),
+            &[make_marked_packet(1)],
+            Some(&Count::new(0, 0, 0, ce_count)),
+            &mut stats,
+        );
+        assert!(ce_received);
+        assert_eq!(
+            info.state,
+            ValidationState::ConditionallyCapable { ce_count }
+        );
+        assert!(info.is_marking());
+        assert_eq!(info.ecn_mark(), Ecn::Ect0);
+        assert_eq!(stats.ecn_path_validation[ValidationOutcome::Capable], 0);
+        assert_eq!(
+            stats.ecn_path_validation[ValidationOutcome::NotCapable(ValidationError::AlwaysCe)],
+            0
+        );
+    }
+
+    #[test]
+    fn conditionally_capable_fails_when_ce_reaches_limit() {
+        let (mut info, mut stats) = make_unknown_info();
+
+        // Accumulate CE marks across several ACKs below CE_LIMIT.
+        for i in 1..CE_LIMIT {
+            let ce_received = info.on_packets_acked(
+                &[make_marked_packet(i)],
+                Some(&Count::new(0, 0, 0, i)),
+                &mut stats,
+            );
+            assert!(ce_received);
+            assert_eq!(
+                info.state,
+                ValidationState::ConditionallyCapable { ce_count: i }
+            );
+            assert!(info.is_marking());
+        }
+
+        // Unmarked ACK with unchanged ECN counts preserves ConditionallyCapable state.
+        let ce_received = info.on_packets_acked(
+            &[make_packet(CE_LIMIT, now(), 100)],
+            Some(&Count::new(0, 0, 0, CE_LIMIT - 1)),
+            &mut stats,
+        );
+        assert!(!ce_received);
+        assert_eq!(
+            info.state,
+            ValidationState::ConditionallyCapable {
+                ce_count: CE_LIMIT - 1
+            }
+        );
+
+        // Reordered ACK with smaller pn is ignored and does not double-count CE.
+        let ce_received = info.on_packets_acked(
+            &[make_marked_packet(CE_LIMIT - 1)],
+            Some(&Count::new(0, 0, 0, CE_LIMIT)),
+            &mut stats,
+        );
+        assert!(!ce_received);
+        assert_eq!(
+            info.state,
+            ValidationState::ConditionallyCapable {
+                ce_count: CE_LIMIT - 1
+            }
+        );
+
+        // Reaching CE_LIMIT fails ECN without reporting CE.
+        let ce_received = info.on_packets_acked(
+            &[make_marked_packet(CE_LIMIT + 1)],
+            Some(&Count::new(0, 0, 0, CE_LIMIT)),
             &mut stats,
         );
         assert!(!ce_received);
@@ -519,68 +619,55 @@ mod tests {
     }
 
     #[test]
-    fn ce_streak_resets_on_ect0() {
+    fn conditionally_capable_becomes_capable_on_ect0() {
         let (mut info, mut stats) = make_unknown_info();
-        let nine = to_u64(TEST_COUNT - 1);
+        let initial_ce = CE_LIMIT - 1;
 
-        // 9 CE marks keep the path Capable.
         let ce_received = info.on_packets_acked(
             &[make_marked_packet(1)],
-            Some(&Count::new(0, 0, 0, nine)),
+            Some(&Count::new(0, 0, 0, initial_ce)),
             &mut stats,
         );
         assert!(ce_received);
-        assert_eq!(info.state, ValidationState::Capable);
+        assert_eq!(
+            info.state,
+            ValidationState::ConditionallyCapable {
+                ce_count: initial_ce
+            }
+        );
 
-        // An ACK with an ECT(0) mark resets consecutive_ce.
+        // An ACK with an ECT(0) increase confirms capability.
         let ce_received = info.on_packets_acked(
             &[make_marked_packet(2)],
-            Some(&Count::new(0, 1, 0, nine)),
-            &mut stats,
-        );
-        assert!(!ce_received);
-        assert_eq!(info.state, ValidationState::Capable);
-
-        // Another burst of 9 CE marks still keeps the path Capable.
-        let ce_received = info.on_packets_acked(
-            &[make_marked_packet(3)],
-            Some(&Count::new(0, 1, 0, nine * 2)),
-            &mut stats,
-        );
-        assert!(ce_received);
-        assert_eq!(info.state, ValidationState::Capable);
-        assert!(info.is_marking());
-    }
-
-    #[test]
-    fn capable_transitions_to_always_ce_across_acks() {
-        let (mut info, mut stats) = make_unknown_info();
-
-        // First validate as Capable with ECT(0).
-        let ce_received = info.on_packets_acked(
-            &[make_marked_packet(1)],
-            Some(&Count::new(0, 1, 0, 0)),
+            Some(&Count::new(0, 1, 0, initial_ce)),
             &mut stats,
         );
         assert!(!ce_received);
         assert_eq!(info.state, ValidationState::Capable);
         assert_eq!(stats.ecn_path_validation[ValidationOutcome::Capable], 1);
 
-        // Receive TEST_COUNT - 1 CE marks across ACKs: still Capable and reports CE.
-        for i in 1..TEST_COUNT {
-            let ce_received = info.on_packets_acked(
-                &[make_marked_packet(to_u64(i + 1))],
-                Some(&Count::new(0, 1, 0, to_u64(i))),
-                &mut stats,
-            );
-            assert!(ce_received);
-            assert_eq!(info.state, ValidationState::Capable);
-        }
-
-        // The TEST_COUNT-th consecutive CE mark disables ECN without reporting CE.
+        // Once Capable, further all-CE ACKs past CE_LIMIT keep the path Capable.
         let ce_received = info.on_packets_acked(
-            &[make_marked_packet(to_u64(TEST_COUNT + 1))],
-            Some(&Count::new(0, 1, 0, to_u64(TEST_COUNT))),
+            &[make_marked_packet(3)],
+            Some(&Count::new(0, 1, 0, initial_ce + CE_LIMIT)),
+            &mut stats,
+        );
+        assert!(ce_received);
+        assert_eq!(info.state, ValidationState::Capable);
+        assert!(info.is_marking());
+        assert_eq!(stats.ecn_path_validation[ValidationOutcome::Capable], 1);
+        assert_eq!(
+            stats.ecn_path_validation[ValidationOutcome::NotCapable(ValidationError::AlwaysCe)],
+            0
+        );
+    }
+
+    #[test]
+    fn all_ce_during_validation_fails() {
+        let (mut info, mut stats) = make_unknown_info();
+        let ce_received = info.on_packets_acked(
+            &[make_marked_packet(10)],
+            Some(&Count::new(0, 0, 0, CE_LIMIT)),
             &mut stats,
         );
         assert!(!ce_received);
@@ -589,67 +676,11 @@ mod tests {
             ValidationState::Failed(ValidationError::AlwaysCe)
         );
         assert!(!info.is_marking());
+        assert_eq!(info.ecn_mark(), Ecn::NotEct);
         assert_eq!(stats.ecn_path_validation[ValidationOutcome::Capable], 0);
         assert_eq!(
             stats.ecn_path_validation[ValidationOutcome::NotCapable(ValidationError::AlwaysCe)],
             1
         );
-    }
-
-    #[test]
-    fn unmarked_ack_preserves_consecutive_ce() {
-        let (mut info, mut stats) = make_unknown_info();
-        let nine = to_u64(TEST_COUNT - 1);
-
-        info.on_packets_acked(
-            &[make_marked_packet(1)],
-            Some(&Count::new(0, 0, 0, nine)),
-            &mut stats,
-        );
-        assert_eq!(info.state, ValidationState::Capable);
-
-        // Unmarked ACK with unchanged ECN counts must not reset consecutive_ce.
-        let ce_received = info.on_packets_acked(
-            &[make_packet(2, now(), 100)],
-            Some(&Count::new(0, 0, 0, nine)),
-            &mut stats,
-        );
-        assert!(!ce_received);
-        assert_eq!(info.state, ValidationState::Capable);
-
-        // One more CE mark reaches TEST_COUNT and fails ECN.
-        let ce_received = info.on_packets_acked(
-            &[make_marked_packet(3)],
-            Some(&Count::new(0, 0, 0, to_u64(TEST_COUNT))),
-            &mut stats,
-        );
-        assert!(!ce_received);
-        assert_eq!(
-            info.state,
-            ValidationState::Failed(ValidationError::AlwaysCe)
-        );
-    }
-
-    #[test]
-    fn reordered_ack_does_not_double_count_ce() {
-        let (mut info, mut stats) = make_unknown_info();
-        let half = to_u64(TEST_COUNT / 2);
-
-        info.on_packets_acked(
-            &[make_marked_packet(10)],
-            Some(&Count::new(0, 0, 0, half)),
-            &mut stats,
-        );
-        assert_eq!(info.state, ValidationState::Capable);
-
-        // Reordered ACK with smaller pn must be ignored and not double-count CE.
-        let ce_received = info.on_packets_acked(
-            &[make_marked_packet(9)],
-            Some(&Count::new(0, 0, 0, half * 2)),
-            &mut stats,
-        );
-        assert!(!ce_received);
-        assert_eq!(info.state, ValidationState::Capable);
-        assert_eq!(info.consecutive_ce, half);
     }
 }
