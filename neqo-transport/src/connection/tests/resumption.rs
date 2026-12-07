@@ -6,7 +6,7 @@
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
-use neqo_common::{Datagram, Decoder, Role, event::Provider as _};
+use neqo_common::{Datagram, Decoder, Encoder, Role, event::Provider as _, to_u64};
 use nss::{AuthenticationStatus, Client, ResumptionToken};
 use test_fixture::{
     DEFAULT_SERVER_NAME, assertions,
@@ -293,7 +293,10 @@ struct NewTokenWriter(Option<usize>);
 
 impl FrameWriter for NewTokenWriter {
     fn write_frames(&mut self, builder: &mut packet::Builder<&mut Vec<u8>>) {
-        let len = self.0.unwrap_or_else(|| builder.remaining() - 3); // Type and length.
+        let len = self.0.unwrap_or_else(|| {
+            let rem = builder.remaining();
+            rem - Encoder::varint_len(FrameType::NewToken.into()) - Encoder::varint_len(to_u64(rem))
+        });
         builder
             .encode_varint(FrameType::NewToken)
             .encode_vvec(&vec![0; len]);

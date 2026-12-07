@@ -35,7 +35,7 @@ use crate::{
 /// a new connection across all QUIC versions this server supports.
 pub const MIN_INITIAL_PACKET_SIZE: usize = 1200;
 
-/// The longest token a client includes in Initial packets. Arbitrary; leaves room for frames.
+/// The longest Token field a client sends in an Initial. Arbitrary; leaves room for CRYPTO frames.
 pub const MAX_INITIAL_TOKEN_LEN: usize = MIN_INITIAL_PACKET_SIZE / 2;
 
 pub const BIT_LONG: u8 = 0x80;

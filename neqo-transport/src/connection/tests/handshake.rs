@@ -2355,7 +2355,7 @@ fn initial_cids(initial: &[u8]) -> (Vec<u8>, Vec<u8>) {
     (dcid, scid)
 }
 
-/// Build a Retry that the client which sent `initial` will accept.
+/// Build a Retry with a Retry Token of `token` for the client which sent `initial`.
 #[cfg(not(feature = "disable-encryption"))]
 fn retry_for(initial: &[u8], token: &[u8]) -> Datagram {
     let (dcid, scid) = initial_cids(initial);
@@ -2397,19 +2397,23 @@ fn retry_scid_matching_initial_dcid() {
     assert_eq!(client.stats().dropped_rx, 0);
 }
 
-/// A Retry with a Retry Token longer than `MAX_INITIAL_TOKEN_LEN` is dropped.
+/// A Retry with a Retry Token longer than `MAX_INITIAL_TOKEN_LEN` closes the connection.
 #[cfg(not(feature = "disable-encryption"))]
 #[test]
 fn retry_token_too_long() {
-    for (len, dropped) in [
-        (packet::MAX_INITIAL_TOKEN_LEN, 0),
-        (packet::MAX_INITIAL_TOKEN_LEN + 1, 1),
-    ] {
+    let retry = |len| {
         let mut client = default_client();
         let initial = client_initial(&mut client);
         drop(client.process(Some(retry_for(&initial, &vec![1; len])), now()));
-        assert_eq!(client.stats().dropped_rx, dropped);
-    }
+        client
+    };
+
+    let client = retry(packet::MAX_INITIAL_TOKEN_LEN);
+    assert_eq!(*client.state(), State::WaitInitial);
+    assert_eq!(client.stats().dropped_rx, 0);
+
+    let client = retry(packet::MAX_INITIAL_TOKEN_LEN + 1);
+    assert_error(&client, &CloseReason::Transport(Error::InvalidRetry));
 }
 
 /// RFC 9000, Section 17.2.2: a server MUST set the Token Length field of an Initial
