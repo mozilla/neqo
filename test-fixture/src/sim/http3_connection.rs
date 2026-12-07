@@ -125,13 +125,14 @@ impl Node {
     pub fn default_client<I: IntoIterator<Item = Box<dyn Goal>>>(goals: I) -> Self {
         Self::new_client(
             Http3Parameters::default().connection_parameters(
-                // Simulator logic does not work with multi-packet MLKEM crypto flights.
                 // Simulated peer address never resolves, interface MTU is pointless.
-                ConnectionParameters::default()
-                    .mlkem(false)
-                    .pmtud_iface_mtu(false),
+                ConnectionParameters::default().pmtud_iface_mtu(false),
             ),
-            boxed![ReachState::new(Http3State::Connected)],
+            // Also wait for the session ticket, so handling it is part of setup.
+            boxed![
+                ReachState::new(Http3State::Connected),
+                ReceiveResumptionToken
+            ],
             goals,
         )
     }
@@ -139,11 +140,8 @@ impl Node {
     pub fn default_server<I: IntoIterator<Item = Box<dyn Goal>>>(goals: I) -> Self {
         Self::new_server(
             Http3Parameters::default().connection_parameters(
-                // Simulator logic does not work with multi-packet MLKEM crypto flights.
                 // Simulated peer address never resolves, interface MTU is pointless.
-                ConnectionParameters::default()
-                    .mlkem(false)
-                    .pmtud_iface_mtu(false),
+                ConnectionParameters::default().pmtud_iface_mtu(false),
             ),
             boxed![ReachState::new(Http3State::Connected)],
             goals,
@@ -267,6 +265,20 @@ impl Goal for ReachState {
                 GoalStatus::Done
             }
             _ => GoalStatus::Waiting,
+        }
+    }
+}
+
+/// A target for a client that is reached once it has processed the server's session ticket.
+#[derive(Debug, Clone, Copy)]
+pub struct ReceiveResumptionToken;
+
+impl Goal for ReceiveResumptionToken {
+    fn handle_event(&mut self, _c: &mut Endpoint, e: &Event, _now: Instant) -> GoalStatus {
+        if matches!(e, Event::Client(Http3ClientEvent::ResumptionToken(_))) {
+            GoalStatus::Done
+        } else {
+            GoalStatus::Waiting
         }
     }
 }

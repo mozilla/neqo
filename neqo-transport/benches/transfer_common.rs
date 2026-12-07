@@ -53,7 +53,7 @@ fn setup(pacing: bool) -> ReadySimulator {
     sim.setup()
 }
 
-/// Runs transfer benchmarks using `iter_batched`, grouping results under
+/// Runs transfer benchmarks using `iter_batched_ref`, grouping results under
 /// `name_prefix` (e.g. `"walltime"` or `"simulated"`).
 pub fn bench(c: &mut Criterion, name_prefix: &str) {
     let mut group = c.benchmark_group("transfer");
@@ -63,7 +63,8 @@ pub fn bench(c: &mut Criterion, name_prefix: &str) {
     // the same transfer.
     for pacing in [false, true] {
         group.bench_function(format!("{name_prefix}/pacing-{pacing}/same-seed"), |b| {
-            b.iter_batched(|| setup(pacing), |sim| black_box(sim.run()), SmallInput);
+            // `_ref`, so dropping the simulator is not timed.
+            b.iter_batched_ref(|| setup(pacing), |sim| black_box(sim.run()), SmallInput);
         });
     }
     group.finish();
@@ -73,6 +74,7 @@ pub fn bench(c: &mut Criterion, name_prefix: &str) {
 #[must_use]
 pub fn criterion_config() -> Criterion {
     Criterion::default()
-        .warm_up_time(Duration::from_secs(5))
+        // A longer warm-up builds large `SmallInput` batches, which slow and destabilize the run.
+        .warm_up_time(Duration::from_secs(1))
         .measurement_time(Duration::from_secs(15))
 }
