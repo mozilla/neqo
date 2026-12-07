@@ -9,7 +9,7 @@ env:
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
   RUSTUP_TOOLCHAIN: stable
   # See bench.yml for the event choices; `cycles:u` has to stay first.
-  PERF_OPT: record -N -F20000 --call-graph fp -e cycles:u,cycles/freq=999/k,instructions/freq=999/u,page-faults,major-faults,cpu-migrations,kmem:rss_stat,sched:sched_switch -m 4096
+  PERF_OPT: record -N -F20000 --call-graph fp -e cycles:u,cycles:k,instructions/freq=999/u,page-faults,major-faults,cpu-migrations,kmem:rss_stat,sched:sched_switch -m 4096
   MTU: 1500
   SIZE: 33554432 # Both the measuring jobs and the table header need these.
   RUNS: 100
@@ -135,6 +135,12 @@ jobs:
         with:
           mtu: ${{ env.MTU }}
 
+      - name: Prepare huge-page text
+        id: huge-page-text
+        uses: $/.github/actions/huge-page-text
+        with:
+          hugetlb: true
+
       # Compare various configurations of neqo against google/quiche, and gather perf data
       # during the hyperfine runs.
       - name: Compare QUIC implementations
@@ -143,6 +149,7 @@ jobs:
           SERVER_CPU: ${{ steps.machine.outputs.server-cpu }}
           CLIENT_CPU: ${{ steps.machine.outputs.client-cpu }}
           UNIT: ${{ matrix.unit }}
+          PRELOAD: ${{ steps.huge-page-text.outputs.preload }}
         run: |
           python3 neqo/.github/scripts/perfcompare.py \
             --host 127.0.0.1 \
@@ -153,6 +160,7 @@ jobs:
             --perf-opt "$PERF_OPT" \
             --server-cpu "$SERVER_CPU" \
             --client-cpu "$CLIENT_CPU" \
+            --preload "$PRELOAD" \
             --unit "$UNIT"
           # Take back what root `perf` wrote.
           sudo chown -R "$(id -u)" ./*.perf hyperfine hyperfine-baseline 2>/dev/null || true
