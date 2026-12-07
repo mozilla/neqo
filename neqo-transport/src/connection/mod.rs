@@ -3057,20 +3057,18 @@ impl Connection {
         );
         let pad_amount = profile.limit() - encoder.len();
         initial.track_padding(pad_amount);
-        if self.conn_params.scone_padding_enabled() {
-            // This ensures that the last bytes are a SCONE indication, if there is enough space.
-            // This is not tracked, other than for congestion control (above)
-            if pad_amount >= Self::SCONE_INDICATION.len() {
-                encoder.pad_to(
-                    profile.limit() - Self::SCONE_INDICATION.len() + 1,
-                    Self::SCONE_INDICATION[0],
-                );
-                encoder.encode(&Self::SCONE_INDICATION[1..]);
-            } else {
-                encoder.pad_to(profile.limit(), Self::SCONE_INDICATION[0]);
-            }
+        let scone_padding = self.conn_params.scone_padding_enabled();
+        let pad_value = if scone_padding {
+            Self::SCONE_INDICATION[0]
         } else {
-            encoder.pad_to(profile.limit(), 0);
+            0
+        };
+        encoder.pad_to(profile.limit(), pad_value);
+        // This ensures that the last bytes are a SCONE indication, if there is enough space.
+        // This is not tracked, other than for congestion control (above)
+        if scone_padding && pad_amount >= Self::SCONE_INDICATION.len() {
+            let offset = profile.limit() - Self::SCONE_INDICATION.len();
+            encoder.as_mut()[offset..].copy_from_slice(Self::SCONE_INDICATION);
         }
     }
 
