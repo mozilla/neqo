@@ -11,7 +11,8 @@ env:
   RUSTUP_TOOLCHAIN: stable
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref_name }}
+  # Every main commit needs a result, as the baseline for PRs based on it.
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref_name }}
   cancel-in-progress: true
 
 permissions:
