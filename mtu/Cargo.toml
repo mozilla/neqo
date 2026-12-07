@@ -2,7 +2,7 @@
 name = "mtu"
 authors.workspace = true
 repository.workspace = true
-version = "0.4.1"
+version = "0.5.0"
 edition.workspace = true
 rust-version.workspace = true
 license = "MIT OR Apache-2.0"

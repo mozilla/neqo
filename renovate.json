@@ -97,7 +97,7 @@
       "extractVersion": "^(?<version>\\d+\\.\\d+\\.\\d+)$"
     },
     {
-      "description": "Commit pins follow a busy branch; update at most monthly (the workflow runs weekly).",
+      "description": "Commit pins follow a busy branch; update at most monthly.",
       "matchDatasources": [
         "git-refs"
       ],

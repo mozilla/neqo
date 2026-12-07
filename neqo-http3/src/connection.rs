@@ -850,8 +850,10 @@ impl Http3Connection {
     pub fn close(&mut self, error: AppError) {
         debug!("[{self}] Close connection error {error:?}");
         self.state = Http3State::Closing(CloseReason::Application(error));
-        if (!self.send_streams.is_empty() || !self.recv_streams.is_empty()) && (error == 0) {
-            debug!("close(0) called when streams still active");
+        if (!self.send_streams.is_empty() || !self.recv_streams.is_empty())
+            && (error == 0 || error == Error::HttpNone.code())
+        {
+            debug!("close(H3_NO_ERROR) called when streams still active");
         }
         self.send_streams.clear();
         self.recv_streams.clear();
@@ -931,6 +933,9 @@ impl Http3Connection {
         } else {
             Http3StreamType::Http
         };
+        let send_initial_priority_update = self.local_params.send_initial_priority_update_enabled()
+            && stream_type == Http3StreamType::Http
+            && request.priority != Priority::default();
 
         let mut send_message = SendMessage::new(
             MessageType::Request,
@@ -957,9 +962,12 @@ impl Http3Connection {
                 },
                 Rc::clone(&self.qpack_decoder),
                 recv_events,
-                PriorityHandler::new(request.priority),
+                PriorityHandler::new(request.priority, send_initial_priority_update),
             )),
         );
+        if send_initial_priority_update {
+            self.control_stream_local.queue_update_priority(stream_id);
+        }
 
         // Call immediately send so that at least headers get sent. This will make Firefox faster,
         // since it can send request body immediately in most cases and does not need to do
