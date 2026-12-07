@@ -32,12 +32,12 @@ simulate!(
     connect_direct,
     [
         Node::new_client(
-            ConnectionParameters::default().mlkem(false),
+            ConnectionParameters::default(),
             [],
             boxed![ReachState::new(State::Confirmed)]
         ),
         Node::new_server(
-            ConnectionParameters::default().mlkem(false),
+            ConnectionParameters::default(),
             [],
             boxed![ReachState::new(State::Confirmed)]
         ),
@@ -60,9 +60,7 @@ simulate!(
     idle_timeout_crazy_rtt,
     [
         Node::new_client(
-            ConnectionParameters::default()
-                .idle_timeout(weeks(1000))
-                .mlkem(false),
+            ConnectionParameters::default().idle_timeout(weeks(1000)),
             boxed![ReachState::new(State::Confirmed),],
             boxed![ReachState::new(State::Closed(CloseReason::Transport(
                 Error::IdleTimeout
@@ -71,9 +69,7 @@ simulate!(
         RandomDelay::new(weeks(6)..weeks(6)),
         Drop::percentage(10),
         Node::new_server(
-            ConnectionParameters::default()
-                .idle_timeout(weeks(1000))
-                .mlkem(false),
+            ConnectionParameters::default().idle_timeout(weeks(1000)),
             boxed![ReachState::new(State::Confirmed),],
             boxed![ReachState::new(State::Closed(CloseReason::Transport(
                 Error::IdleTimeout
@@ -96,13 +92,13 @@ simulate!(
     connect_fixed_rtt,
     [
         Node::new_client(
-            ConnectionParameters::default().mlkem(false),
+            ConnectionParameters::default(),
             [],
             boxed![ReachState::new(State::Confirmed)]
         ),
         RandomDelay::new(DELAY..DELAY),
         Node::new_server(
-            ConnectionParameters::default().mlkem(false),
+            ConnectionParameters::default(),
             [],
             boxed![ReachState::new(State::Confirmed)]
         ),
@@ -114,14 +110,14 @@ simulate!(
     connect_taildrop_jitter,
     [
         Node::new_client(
-            ConnectionParameters::default().mlkem(false),
+            ConnectionParameters::default(),
             [],
             boxed![ReachState::new(State::Confirmed)]
         ),
         TailDrop::dsl_downlink(),
         RandomDelay::new(ZERO..JITTER),
         Node::new_server(
-            ConnectionParameters::default().mlkem(false),
+            ConnectionParameters::default(),
             [],
             boxed![ReachState::new(State::Confirmed)]
         ),
@@ -134,13 +130,13 @@ simulate!(
     connect_taildrop,
     [
         Node::new_client(
-            ConnectionParameters::default().mlkem(false),
+            ConnectionParameters::default(),
             [],
             boxed![ReachState::new(State::Confirmed)]
         ),
         TailDrop::dsl_downlink(),
         Node::new_server(
-            ConnectionParameters::default().mlkem(false),
+            ConnectionParameters::default(),
             [],
             boxed![ReachState::new(State::Confirmed)]
         ),
