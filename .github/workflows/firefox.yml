@@ -60,6 +60,7 @@ jobs:
         id: nss
         run: |
           if ! NSS_RS_REV=$(awk '
+            { sub(/\r$/, "") }
             /^\[\[package\]\]$/ { in_nss = 0; next }
             /^name = "nss-rs"$/ { packages++; in_nss = 1; next }
             in_nss && /^source = / {
