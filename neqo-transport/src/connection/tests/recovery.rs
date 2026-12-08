@@ -4,7 +4,10 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
-use std::time::{Duration, Instant};
+use std::{
+    num::NonZeroU8,
+    time::{Duration, Instant},
+};
 
 use nss::AuthenticationStatus;
 use test_fixture::{
@@ -933,7 +936,7 @@ fn fast_pto() {
     // to work.
     let mut client = new_client(
         ConnectionParameters::default()
-            .fast_pto(FAST_PTO_SCALE / 2)
+            .fast_pto(NonZeroU8::new(FAST_PTO_SCALE / 2).unwrap())
             .mlkem(false),
     );
     let mut server = default_server();
@@ -978,7 +981,7 @@ fn fast_pto_persistent_congestion() {
     // to work.
     let mut client = new_client(
         ConnectionParameters::default()
-            .fast_pto(FAST_PTO_SCALE * 2)
+            .fast_pto(NonZeroU8::new(FAST_PTO_SCALE * 2).unwrap())
             .mlkem(false),
     );
     let mut server = default_server();

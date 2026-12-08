@@ -22,15 +22,18 @@ use super::{assert_error, forged_server_initial};
 #[cfg(not(feature = "disable-encryption"))]
 use crate::frame::FrameType;
 use crate::{
-    ConnectionParameters, ERROR_VERSION_NEGOTIATION, Error, MIN_INITIAL_PACKET_SIZE, Stats,
-    Version,
+    ConnectionParameters, Error, MIN_INITIAL_PACKET_SIZE, Stats, Version,
     connection::tests::{AT_LEAST_PTO, connect_rtt_idle_with_modifier},
     packet,
     tparams::{TransportParameter, TransportParameterId::*},
+    version::Wire,
 };
 
 // The expected PTO duration after the first Initial is sent.
 const INITIAL_PTO: Duration = Duration::from_millis(300);
+
+/// A version that neither endpoint supports (it was draft-29).
+const OTHER_VERSION: Wire = 0xff00_001d;
 
 /// # Panics
 ///
@@ -354,31 +357,6 @@ fn compatible_downgrade_resumed() {
     assert_eq!(server.version(), Version::Version1);
 }
 
-/// Inject a Version Negotiation packet, which the client detects when it validates the
-/// server `version_negotiation` transport parameter.
-#[test]
-fn version_negotiation_downgrade() {
-    const DOWNGRADE: Version = Version::Draft29;
-
-    let mut client = default_client();
-    // The server sets the current version in the transport parameter and
-    // protects Initial packets with the version in its configuration.
-    // When a server `Connection` is created by a `Server`, the configuration is set
-    // to match the version of the packet it first receives.  This replicates that.
-    let mut server =
-        new_server(ConnectionParameters::default().versions(DOWNGRADE, Version::all()));
-
-    // Start the handshake and spoof a VN packet.
-    vn_to_client(&mut client, &[DOWNGRADE]);
-
-    connect_fail(
-        &mut client,
-        &mut server,
-        Error::VersionNegotiation,
-        Error::Peer(ERROR_VERSION_NEGOTIATION),
-    );
-}
-
 /// A server connection needs to be configured with the version that the client attempts.
 /// Otherwise, it will object to the client transport parameters and not do anything.
 #[test]
@@ -409,21 +387,19 @@ fn invalid_server_version() {
 
 #[test]
 fn invalid_current_version_client() {
-    const OTHER_VERSION: Version = Version::Draft29;
-
     let mut client = default_client();
     let mut server = default_server();
 
-    assert_ne!(OTHER_VERSION, client.version());
     client
         .set_local_tparam(
             VersionInformation,
             TransportParameter::Versions {
-                current: OTHER_VERSION.wire_version(),
+                current: OTHER_VERSION,
                 other: Version::all()
                     .iter()
                     .copied()
                     .map(Version::wire_version)
+                    .chain([OTHER_VERSION])
                     .collect(),
             },
         )
@@ -443,20 +419,18 @@ fn invalid_current_version_client() {
 /// the transport parameter can be modified.
 #[test]
 fn invalid_current_version_server() {
-    const OTHER_VERSION: Version = Version::Draft29;
-
     let mut client = default_client();
     let mut server = new_server(
         ConnectionParameters::default().versions(Version::default(), vec![Version::default()]),
     );
 
-    assert!(!Version::default().is_compatible(OTHER_VERSION));
+    assert!(Version::try_from(OTHER_VERSION).is_err());
     server
         .set_local_tparam(
             VersionInformation,
             TransportParameter::Versions {
-                current: OTHER_VERSION.wire_version(),
-                other: vec![OTHER_VERSION.wire_version()],
+                current: OTHER_VERSION,
+                other: vec![OTHER_VERSION],
             },
         )
         .unwrap();
@@ -493,14 +467,14 @@ fn chosen_version_not_offered_by_client() {
 }
 
 /// Sets the client's Version Information to `current` and `other`; the server rejects it.
-fn client_versions_fail(mut client: Connection, current: Version, other: Version) {
+fn client_versions_fail(mut client: Connection, current: Version, other: Wire) {
     let mut server = default_server();
     client
         .set_local_tparam(
             VersionInformation,
             TransportParameter::Versions {
                 current: current.wire_version(),
-                other: vec![other.wire_version()],
+                other: vec![other],
             },
         )
         .unwrap();
@@ -515,18 +489,18 @@ fn client_versions_fail(mut client: Connection, current: Version, other: Version
 
 #[test]
 fn no_compatible_version() {
-    const OTHER_VERSION: Version = Version::Draft29;
-
-    let client = default_client();
-    assert_ne!(OTHER_VERSION, client.version());
-    client_versions_fail(client, Version::default(), OTHER_VERSION);
+    client_versions_fail(default_client(), Version::default(), OTHER_VERSION);
 }
 
 /// A server treats a client Chosen Version that is not in its Available Versions as a parsing
 /// failure, even if Available Versions lists another compatible version.
 #[test]
 fn chosen_version_not_available() {
-    client_versions_fail(default_client(), Version::Version1, Version::Version2);
+    client_versions_fail(
+        default_client(),
+        Version::Version1,
+        Version::Version2.wire_version(),
+    );
 }
 
 /// Answers the next client Initial with a Version Negotiation packet listing `versions`.
@@ -541,7 +515,7 @@ fn vn_to_client(client: &mut Connection, versions: &[Version]) -> Datagram {
 /// if the server's Available Versions field is empty.
 #[test]
 fn version_negotiation_empty_available_versions() {
-    const OTHER_VERSION: Version = Version::Draft29;
+    const OTHER_VERSION: Version = Version::Version2;
 
     let mut client = default_client();
     let mut server =
@@ -641,11 +615,11 @@ fn version_negotiation_compatible_downgrade() {
 /// ignores any further Version Negotiation packets.
 #[test]
 fn version_negotiation_twice() {
-    const OTHER_VERSION: Version = Version::Draft29;
+    const OTHER_VERSION: Version = Version::Version2;
 
     let mut client = default_client();
     vn_to_client(&mut client, &[OTHER_VERSION]);
-    let initial = vn_to_client(&mut client, &[Version::Version2]);
+    let initial = vn_to_client(&mut client, &[Version::Version1]);
     assert_version(&initial, OTHER_VERSION.wire_version());
     let initial = client.process_output(now()).dgram().unwrap();
     assert_version(&initial, OTHER_VERSION.wire_version());
