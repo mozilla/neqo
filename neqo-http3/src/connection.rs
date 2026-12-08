@@ -522,13 +522,6 @@ impl Http3Connection {
         settings: HSettings,
         now: Instant,
     ) -> Res<()> {
-        h3_qlog::parameters_set(
-            conn.qlog_mut(),
-            Initiator::Remote,
-            &settings,
-            Some(true),
-            now,
-        );
         self.initialize_http3_connection(conn, now)?;
         self.set_qpack_settings(&settings)?;
         self.settings_state = Http3RemoteSettingsState::ZeroRtt(settings);

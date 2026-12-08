@@ -4102,28 +4102,27 @@ mod tests {
 
         drop(client);
         let output = contents.to_string();
-        let events: Vec<&str> = output
+        let parameters_set_events: Vec<&str> = output
             .lines()
             .filter(|l| l.contains("http3:parameters_set"))
             .collect();
 
-        // 1. Restored (remembered) server settings, logged while still waiting.
-        // 2. Our own settings, sent on the control stream.
-        // 3. The server's real settings, once they arrive.
-        assert_eq!(events.len(), 3, "unexpected events: {events:?}");
+        // 1. Our own settings, sent on the control stream.
+        // 2. The server's real settings, once they arrive.
+        assert_eq!(
+            parameters_set_events.len(),
+            2,
+            "unexpected events: {parameters_set_events:?}"
+        );
 
-        assert!(events[0].contains(r#""initiator":"remote""#));
-        assert!(events[0].contains(r#""waits_for_settings":true"#));
-        assert!(events[0].contains(r#""max_table_capacity":100"#));
+        assert!(parameters_set_events[0].contains(r#""initiator":"local""#));
+        assert!(!parameters_set_events[0].contains("waits_for_settings"));
 
-        assert!(events[1].contains(r#""initiator":"local""#));
-        assert!(!events[1].contains("waits_for_settings"));
-
-        assert!(events[2].contains(r#""initiator":"remote""#));
-        assert!(!events[2].contains("waits_for_settings"));
-        assert!(events[2].contains(r#""max_field_section_size":10000"#));
-        assert!(events[2].contains(r#""max_table_capacity":100"#));
-        assert!(events[2].contains(r#""blocked_streams_count":100"#));
+        assert!(parameters_set_events[1].contains(r#""initiator":"remote""#));
+        assert!(!parameters_set_events[1].contains("waits_for_settings"));
+        assert!(parameters_set_events[1].contains(r#""max_field_section_size":10000"#));
+        assert!(parameters_set_events[1].contains(r#""max_table_capacity":100"#));
+        assert!(parameters_set_events[1].contains(r#""blocked_streams_count":100"#));
     }
 
     #[test]
