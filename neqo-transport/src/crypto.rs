@@ -127,8 +127,6 @@ impl Crypto {
         agent.disable_end_of_early_data()?;
         let extension = match version {
             Version::Version2 | Version::Version1 => 0x39,
-            #[cfg(feature = "draft-29")]
-            Version::Draft29 => 0xffa5,
         };
         agent.extension_handler(extension, tphandler)?;
         Ok(Self {
@@ -1956,8 +1954,6 @@ mod tests {
             let expected = match version {
                 Version::Version2 => V2_SECRETS,
                 Version::Version1 => V1_SECRETS,
-                #[cfg(feature = "draft-29")]
-                Version::Draft29 => V1_SECRETS,
             };
             for direction in [CryptoDxDirection::Read, CryptoDxDirection::Write] {
                 let mut app =

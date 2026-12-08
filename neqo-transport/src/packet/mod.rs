@@ -1667,12 +1667,6 @@ mod tests {
         0xfb, 0x3f, 0x0f, 0x24, 0x96, 0xba,
     ];
 
-    const SAMPLE_RETRY_29: &[u8] = &[
-        0xff, 0xff, 0x00, 0x00, 0x1d, 0x00, 0x08, 0xf0, 0x67, 0xa5, 0x50, 0x2a, 0x42, 0x62, 0xb5,
-        0x74, 0x6f, 0x6b, 0x65, 0x6e, 0xd1, 0x69, 0x26, 0xd8, 0x1f, 0x6f, 0x9c, 0xa2, 0x95, 0x3a,
-        0x8a, 0xa4, 0x57, 0x5e, 0x1e, 0x49,
-    ];
-
     const RETRY_TOKEN: &[u8] = b"token";
 
     #[cfg(test)]
@@ -1707,11 +1701,6 @@ mod tests {
     }
 
     #[test]
-    fn build_retry_29() {
-        build_retry_single(Version::Draft29, SAMPLE_RETRY_29);
-    }
-
-    #[test]
     fn build_retry_multiple() {
         // Run the build_retry test a few times.
         // Odds are approximately 1 in 8 that the full comparison doesn't happen
@@ -1719,7 +1708,6 @@ mod tests {
         for _ in 0..32 {
             build_retry_v2();
             build_retry_v1();
-            build_retry_29();
         }
     }
 
@@ -1745,12 +1733,6 @@ mod tests {
     fn decode_retry_v1() {
         let mut sample_retry_v1 = SAMPLE_RETRY_V1.to_vec();
         decode_retry(Version::Version1, &mut sample_retry_v1);
-    }
-
-    #[test]
-    fn decode_retry_29() {
-        let mut sample_retry_29 = SAMPLE_RETRY_29.to_vec();
-        decode_retry(Version::Draft29, &mut sample_retry_29);
     }
 
     /// Check some packets that are clearly not valid Retry packets.
@@ -1790,7 +1772,7 @@ mod tests {
     const SAMPLE_VN: &[u8] = &[
         0x80, 0x00, 0x00, 0x00, 0x00, 0x08, 0xf0, 0x67, 0xa5, 0x50, 0x2a, 0x42, 0x62, 0xb5, 0x08,
         0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08, 0x6b, 0x33, 0x43, 0xcf, 0x00, 0x00, 0x00,
-        0x01, 0xff, 0x00, 0x00, 0x1d, 0x0a, 0x0a, 0x0a, 0x0a,
+        0x01, 0x0a, 0x0a, 0x0a, 0x0a,
     ];
 
     #[test]
