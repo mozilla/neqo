@@ -394,3 +394,69 @@ fn low() {
     assert_eq!(stats_after.new_token, 1);
     assert_eq!(stats_after.stream, stats_before.stream + 1);
 }
+
+/// Returns the IDs of the streams that have new data in the client's next datagram.
+fn streams_in_next_datagram(client: &mut Connection, server: &mut Connection) -> Vec<StreamId> {
+    _ = server.events().count(); // Drain events.
+    let dgram = client.process_output(now()).dgram();
+    server.process_input(dgram.expect("client should send a datagram"), now());
+    server
+        .events()
+        .filter_map(|e| match e {
+            ConnectionEvent::RecvStreamReadable { stream_id } => Some(stream_id),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn tiny_stream_does_not_overtake_earlier_stream() {
+    let mut client = default_client();
+    let mut server = default_server();
+    connect(&mut client, &mut server);
+
+    let id_first = client.stream_create(StreamType::UniDi).unwrap();
+    fill_stream(&mut client, id_first);
+
+    // The stream opens and closes in a single STREAM frame with the FIN bit set
+    let id_second = client.stream_create(StreamType::UniDi).unwrap();
+    client.stream_send(id_second, &[0x42; 100]).unwrap();
+    client.stream_close_send(id_second).unwrap();
+
+    let stream_ids = streams_in_next_datagram(&mut client, &mut server);
+    assert!(
+        !stream_ids.contains(&id_second),
+        "{id_second} was sent ahead of {id_first}: {stream_ids:?}"
+    );
+}
+
+#[test]
+fn fin_frame_does_not_overtake_higher_priority_stream() {
+    let mut client = default_client();
+    let mut server = default_server();
+    connect(&mut client, &mut server);
+
+    let id_normal = client.stream_create(StreamType::UniDi).unwrap();
+    fill_stream(&mut client, id_normal);
+    client.stream_close_send(id_normal).unwrap();
+
+    let id_high = client.stream_create(StreamType::UniDi).unwrap();
+    fill_stream(&mut client, id_high);
+    client
+        .stream_priority(
+            id_high,
+            TransmissionPriority::High,
+            RetransmissionPriority::default(),
+        )
+        .unwrap();
+
+    let stream_ids = streams_in_next_datagram(&mut client, &mut server);
+    assert!(
+        !stream_ids.contains(&id_normal),
+        "Normal {id_normal} was sent ahead of High {id_high}: {stream_ids:?}"
+    );
+    assert!(
+        stream_ids.contains(&id_high),
+        "High {id_high} was not sent: {stream_ids:?}"
+    );
+}
