@@ -56,6 +56,43 @@ jobs:
           path: neqo
           persist-credentials: false
 
+      - name: Read locked NSS revision
+        id: nss
+        run: |
+          if ! NSS_RS_REV=$(awk '
+            /^\[\[package\]\]$/ { in_nss = 0; next }
+            /^name = "nss-rs"$/ { packages++; in_nss = 1; next }
+            in_nss && /^source = / {
+              sources++
+              sub(/^.*#/, "")
+              sub(/".*$/, "")
+              revision = $0
+            }
+            END {
+              if (packages != 1 || sources != 1 || revision == "") {
+                exit 1
+              }
+              print revision
+            }
+          ' neqo/Cargo.lock); then
+            echo "::error::Expected exactly one nss-rs Git package in neqo/Cargo.lock"
+            exit 1
+          fi
+          if [[ ! "$NSS_RS_REV" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid nss-rs revision in neqo/Cargo.lock: $NSS_RS_REV"
+            exit 1
+          fi
+          echo "revision=$NSS_RS_REV" >> "$GITHUB_OUTPUT"
+
+      - name: Check out NSS
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: mozilla/nss-rs
+          ref: ${{ steps.nss.outputs.revision }}
+          path: nss-rs
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: Check out Gecko
         id: gecko
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -93,11 +130,20 @@ jobs:
           cargo metadata --manifest-path ../neqo/Cargo.toml --format-version 1 --no-deps | jq '[.packages[] | {name, version}]' > ../neqo-versions.json
 
           NEQO_CRATES="mtu neqo-common neqo-http3 neqo-qpack neqo-transport neqo-udp"
+
+          # Override every nss-rs Git dependency, including transitive Git dependencies,
+          # with the revision locked by Neqo. This keeps nss-rs and test-fixture unified.
           {
             echo '[patch."https://github.com/mozilla/neqo"]'
             for crate in $NEQO_CRATES; do
               echo "$crate = { path = \"../neqo/$crate\" }"
             done
+          } >> Cargo.toml
+
+          {
+            echo '[patch."https://github.com/mozilla/nss-rs"]'
+            echo 'nss-rs = { path = "../nss-rs" }'
+            echo 'test-fixture = { path = "../nss-rs/test-fixture" }'
           } >> Cargo.toml
 
           # shellcheck disable=SC2086
