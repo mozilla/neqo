@@ -33,7 +33,7 @@ use crate::{
 const INITIAL_PTO: Duration = Duration::from_millis(300);
 
 /// A version that neither endpoint supports (it was draft-29).
-const UNSUPPORTED_VERSION: Wire = 0xff00_001d;
+const OTHER_VERSION: Wire = 0xff00_001d;
 
 /// # Panics
 ///
@@ -394,12 +394,12 @@ fn invalid_current_version_client() {
         .set_local_tparam(
             VersionInformation,
             TransportParameter::Versions {
-                current: UNSUPPORTED_VERSION,
+                current: OTHER_VERSION,
                 other: Version::all()
                     .iter()
                     .copied()
                     .map(Version::wire_version)
-                    .chain([UNSUPPORTED_VERSION])
+                    .chain([OTHER_VERSION])
                     .collect(),
             },
         )
@@ -424,13 +424,13 @@ fn invalid_current_version_server() {
         ConnectionParameters::default().versions(Version::default(), vec![Version::default()]),
     );
 
-    assert!(Version::try_from(UNSUPPORTED_VERSION).is_err());
+    assert!(Version::try_from(OTHER_VERSION).is_err());
     server
         .set_local_tparam(
             VersionInformation,
             TransportParameter::Versions {
-                current: UNSUPPORTED_VERSION,
-                other: vec![UNSUPPORTED_VERSION],
+                current: OTHER_VERSION,
+                other: vec![OTHER_VERSION],
             },
         )
         .unwrap();
@@ -489,7 +489,7 @@ fn client_versions_fail(mut client: Connection, current: Version, other: Wire) {
 
 #[test]
 fn no_compatible_version() {
-    client_versions_fail(default_client(), Version::default(), UNSUPPORTED_VERSION);
+    client_versions_fail(default_client(), Version::default(), OTHER_VERSION);
 }
 
 /// A server treats a client Chosen Version that is not in its Available Versions as a parsing
