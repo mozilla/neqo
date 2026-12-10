@@ -68,6 +68,64 @@ impl Length for usize {
     }
 }
 
+/// A validated length value guaranteed to fit in both `usize` and `u64`.
+///
+/// Because `usize::BITS <= u64::BITS` on all supported targets, storing the
+/// value as `usize` ensures infallible conversion to both `usize` and `u64`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Len(usize);
+
+impl Len {
+    pub const ZERO: Self = Self(0);
+
+    #[must_use]
+    pub const fn new(v: usize) -> Self {
+        Self(v)
+    }
+
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        to_u64(self.0)
+    }
+}
+
+impl Length for Len {
+    fn as_u64(self) -> u64 {
+        Self::as_u64(self)
+    }
+}
+
+impl From<usize> for Len {
+    fn from(v: usize) -> Self {
+        Self(v)
+    }
+}
+
+impl From<Len> for usize {
+    fn from(v: Len) -> Self {
+        v.0
+    }
+}
+
+impl From<Len> for u64 {
+    fn from(v: Len) -> Self {
+        v.as_u64()
+    }
+}
+
+impl TryFrom<u64> for Len {
+    type Error = std::num::TryFromIntError;
+
+    fn try_from(v: u64) -> Result<Self, Self::Error> {
+        usize::try_from(v).map(Self)
+    }
+}
+
 /// Convert a `usize` to `u64`.
 #[expect(
     clippy::cast_possible_truncation,
@@ -146,7 +204,7 @@ macro_rules! dispatch {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use super::{const_max, const_min};
+    use super::{Len, Length, const_max, const_min};
 
     #[test]
     fn const_minmax() {
@@ -154,5 +212,18 @@ mod tests {
             assert_eq!(const_min(a, b), min);
             assert_eq!(const_max(a, b), max);
         }
+    }
+
+    #[test]
+    fn len_conversions() {
+        let len = Len::new(42);
+        assert_eq!(len.as_usize(), 42);
+        assert_eq!(len.as_u64(), 42);
+        assert_eq!(usize::from(len), 42);
+        assert_eq!(u64::from(len), 42);
+        assert_eq!(Length::as_u64(len), 42);
+        assert_eq!(Len::from(42_usize), len);
+        assert_eq!(Len::try_from(42_u64).unwrap(), len);
+        assert_eq!(Len::ZERO.as_usize(), 0);
     }
 }
