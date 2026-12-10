@@ -36,7 +36,6 @@ const QPACK_ENCODER_STREAM_ERROR: AppError = 0x201;
 const QPACK_DECODER_STREAM_ERROR: AppError = 0x202;
 
 #[derive(Debug, PartialEq, PartialOrd, Ord, Eq, Clone, Copy)]
-#[expect(clippy::struct_field_names, reason = "That's how they are called.")]
 pub struct Settings {
     max_table_size_decoder: u64,
     max_table_size_encoder: u64,
@@ -44,6 +43,8 @@ pub struct Settings {
     /// Upper bound on the number of streams the encoder tracks.
     /// Dynamic table references will be avoided once this limit is hit.
     max_tracked_streams: usize,
+    /// Whether the encoder uses Huffman coding for literal strings.
+    use_huffman: bool,
 }
 
 impl Default for Settings {
@@ -54,6 +55,7 @@ impl Default for Settings {
             max_table_size_encoder: MAX_TABLE_SIZE_DEFAULT,
             max_blocked_streams: 20,
             max_tracked_streams: 1000,
+            use_huffman: true,
         }
     }
 }
@@ -111,6 +113,17 @@ impl Settings {
     #[must_use]
     pub const fn max_tracked_streams(mut self, v: usize) -> Self {
         self.max_tracked_streams = v;
+        self
+    }
+
+    #[must_use]
+    pub const fn get_use_huffman(&self) -> bool {
+        self.use_huffman
+    }
+
+    #[must_use]
+    pub const fn use_huffman(mut self, v: bool) -> Self {
+        self.use_huffman = v;
         self
     }
 }
