@@ -80,10 +80,21 @@ impl Pmtud {
         }
     }
 
+    /// Creates a new PMTUD instance that starts at the smallest MTU in the search table.
     #[must_use]
     pub fn new(remote_ip: IpAddr) -> Self {
+        Self::with_initial_mtu(remote_ip, 0)
+    }
+
+    /// Creates a new PMTUD instance that starts at `initial_mtu`. The value is rounded down to the
+    /// closest entry of the search table (or to the smallest entry if the value is below it).
+    #[must_use]
+    pub fn with_initial_mtu(remote_ip: IpAddr, initial_mtu: usize) -> Self {
         let search_table = Self::search_table(remote_ip);
-        let probe_index = 0;
+        let probe_index = search_table
+            .iter()
+            .rposition(|&mtu| mtu <= initial_mtu)
+            .unwrap_or(0);
         Self {
             search_table,
             header_size: Self::header_size(remote_ip),
@@ -537,6 +548,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The initial MTU is rounded down to the closest search table entry.
+    #[test]
+    fn initial_mtu_rounds_down() {
+        for &addr in &[V4, V6] {
+            let hdr = Pmtud::header_size(addr);
+            for (initial, expected) in [
+                (0, 1280),
+                (1279, 1280),
+                (1280, 1280),
+                (1400, 1380),
+                (1500, 1500),
+                (9000, 8191),
+                (usize::MAX, 65535),
+            ] {
+                let pmtud = Pmtud::with_initial_mtu(addr, initial);
+                assert_eq!(pmtud.plpmtu(), expected - hdr, "{addr} {initial}");
+            }
+        }
+        assert_eq!(
+            Pmtud::with_initial_mtu(V4, 0).plpmtu(),
+            Pmtud::new(V4).plpmtu()
+        );
     }
 
     /// Tests that the raise timer only probes upward, not downward.
