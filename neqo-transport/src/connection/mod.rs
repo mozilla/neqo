@@ -3376,11 +3376,25 @@ impl Connection {
         let was_authentication_pending =
             *self.crypto.tls().state() == HandshakeState::AuthenticationPending;
         let try_update = data.is_some();
-        match self
+        let tls_state = self
             .crypto
             .handshake(now, space, data)
-            .map_err(|e| self.tps.borrow_mut().take_error().unwrap_or(e))?
+            .map_err(|e| self.tps.borrow_mut().take_error().unwrap_or(e))?;
+        // A client only reaches server authentication or handshake completion after
+        // EncryptedExtensions, which must carry transport parameters (RFC 9001 Section 8.2).
+        if self.role == Role::Client
+            && matches!(
+                tls_state,
+                HandshakeState::AuthenticationPending
+                    | HandshakeState::EchFallbackAuthenticationPending(_)
+                    | HandshakeState::Complete(_)
+            )
+            && self.tps.borrow().remote_handshake().is_none()
         {
+            warn!("[{self}] No transport parameters, closing connection");
+            return Err(Error::CryptoAlert(109)); // missing_extension
+        }
+        match tls_state {
             HandshakeState::Authenticated(_) | HandshakeState::InProgress => (),
             HandshakeState::AuthenticationPending => {
                 if !was_authentication_pending {
