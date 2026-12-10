@@ -347,6 +347,7 @@ mod tests {
             max_table_size_decoder,
             max_blocked_streams: 100,
             max_tracked_streams: 4096,
+            use_huffman: true,
         });
         decoder.add_send_stream(send_stream_id).unwrap();
         decoder.add_recv_stream(recv_stream_id).unwrap();
@@ -874,6 +875,7 @@ mod tests {
             max_table_size_decoder: 300,
             max_blocked_streams: 1,
             max_tracked_streams: 4096,
+            use_huffman: true,
         });
         // One blocked stream is within the advertised limit.
         assert!(
@@ -895,6 +897,7 @@ mod tests {
             max_table_size_decoder: 300,
             max_blocked_streams: 0,
             max_tracked_streams: 4096,
+            use_huffman: true,
         });
         assert!(
             decoder
