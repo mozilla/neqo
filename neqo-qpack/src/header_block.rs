@@ -7,7 +7,7 @@
 use std::{
     fmt::{self, Display, Formatter},
     mem,
-    ops::{Deref, Div as _},
+    ops::Deref,
 };
 
 use neqo_common::Header;
@@ -289,7 +289,7 @@ impl<'a> HeaderDecoder<'a> {
                 return Err(Error::Decompression);
             }
             let max_value = total_num_of_inserts + max_entries;
-            let max_wrapped = max_value.div(full_range) * full_range;
+            let max_wrapped = (max_value / full_range) * full_range;
             let mut req_insert_cnt = max_wrapped + encoded - 1;
             if req_insert_cnt > max_value {
                 if req_insert_cnt < full_range {
