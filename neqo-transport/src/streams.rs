@@ -293,12 +293,14 @@ impl Streams {
         now: Instant,
         rtt: Duration,
     ) {
-        // Send `DATA_BLOCKED` as necessary.
-        self.sender_fc
-            .borrow_mut()
-            .write_frames(builder, tokens, stats);
-        if builder.is_full() {
-            return;
+        // Send `DATA_BLOCKED` as necessary, once no stream has unsent data left.
+        if self.sender_fc.borrow().is_blocked() && !self.send.has_unsent_data() {
+            self.sender_fc
+                .borrow_mut()
+                .write_frames(builder, tokens, stats);
+            if builder.is_full() {
+                return;
+            }
         }
 
         // Send `MAX_DATA` as necessary.
