@@ -9,7 +9,7 @@ use std::{
     io::{self, Cursor},
 };
 
-use crate::{Length, expect_usize, hex::HexWithLen, to_u64};
+use crate::{Len, Length, expect_usize, hex::HexWithLen, to_u64};
 
 pub const MAX_VARINT: u64 = (1 << 62) - 1;
 
@@ -188,15 +188,27 @@ impl<'a> Decoder<'a> {
         res
     }
 
-    fn decode_checked(&mut self, n: Option<u64>) -> Option<&'a [u8]> {
-        if let Ok(l) = usize::try_from(n?) {
-            self.decode(l)
+    fn checked_len(&mut self, n: Option<u64>) -> Option<Len> {
+        if let Ok(len) = Len::try_from(n?) {
+            Some(len)
         } else {
             // sizeof(usize) < sizeof(u64) and the value is greater than
             // usize can hold. Throw away the rest of the input.
             self.offset = self.buf.len();
             None
         }
+    }
+
+    /// Decodes a QUIC variable-length integer as a [`Len`], returning `None`
+    /// if decoding fails or the value does not fit in `usize`.
+    pub fn decode_varint_len(&mut self) -> Option<Len> {
+        let len = self.decode_varint();
+        self.checked_len(len)
+    }
+
+    fn decode_checked(&mut self, n: Option<u64>) -> Option<&'a [u8]> {
+        let len = self.checked_len(n)?;
+        self.decode(len.as_usize())
     }
 
     /// Decodes a TLS-style length-prefixed buffer.
@@ -1139,6 +1151,17 @@ mod tests {
             assert_eq!(dec.remaining(), 0);
             assert_eq!(v, c.v);
         }
+    }
+
+    #[test]
+    fn decode_varint_len_test() {
+        let mut enc = Encoder::default();
+        enc.encode_varint(42_u64);
+        let mut dec = enc.as_decoder();
+        let len = dec.decode_varint_len().expect("should decode");
+        assert_eq!(len.as_usize(), 42);
+        assert_eq!(len.as_u64(), 42);
+        assert!(dec.decode_varint_len().is_none());
     }
 
     #[test]
