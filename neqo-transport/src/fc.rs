@@ -11,7 +11,7 @@ use std::{
     cmp::min,
     fmt::{Debug, Display},
     num::NonZeroU64,
-    ops::{Deref, DerefMut, Index, IndexMut},
+    ops::{Deref, DerefMut, Index, IndexMut, Range},
     time::{Duration, Instant},
 };
 
@@ -657,6 +657,17 @@ impl RemoteStreamLimit {
         assert!(self.is_allowed(new_stream));
         new_stream
     }
+
+    /// Return the skipped ordinals if this ID advances the opening frontier.
+    pub fn open_through(&mut self, stream_id: StreamId) -> Res<Option<Range<u64>>> {
+        if !self.is_new_stream(stream_id)? {
+            return Ok(None);
+        }
+        let skipped = self.next_stream.index()..stream_id.index();
+        self.next_stream = stream_id;
+        self.next_stream.next();
+        Ok(Some(skipped))
+    }
 }
 
 impl Deref for RemoteStreamLimit {
@@ -1061,6 +1072,24 @@ mod test {
             fc[StreamType::UniDi].is_new_stream(StreamId::from(unidi + 8)),
             Err(Error::StreamLimit)
         );
+    }
+
+    #[test]
+    fn sparse_open_protocol_limit() {
+        let count = MAX_STREAMS_LIMIT;
+        for role in [Role::Client, Role::Server] {
+            let mut limits = RemoteStreamLimits::new(0, count, role);
+            let limit = &mut limits[StreamType::UniDi];
+            let first = StreamId::init(StreamType::UniDi, role.remote());
+            let last = StreamId::new(first.as_u64() + (count - 1) * 4);
+            assert_eq!(limit.open_through(last), Ok(Some(0..count - 1)));
+            assert_eq!(limit.open_through(first), Ok(None));
+            assert_eq!(limit.open_through(last), Ok(None));
+            assert_eq!(
+                limit.open_through(StreamId::new(last.as_u64() + 4)),
+                Err(Error::StreamLimit)
+            );
+        }
     }
 
     #[test]
