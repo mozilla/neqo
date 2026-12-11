@@ -2689,22 +2689,27 @@ fn expand_datagram_that_ends_in_short_datagram_frame() {
     assert_eq!(client.stats().frame_tx.padding, 1);
 }
 
-struct OmitExtension;
+/// Handles the peer's transport parameters, but omits writing its own extension.
+struct OmitExtension(Rc<RefCell<dyn ExtensionHandler>>);
 
 impl ExtensionHandler for OmitExtension {
     fn write(&mut self, _: HandshakeMessage, _: bool, _: &mut [u8]) -> ExtensionWriterResult {
         ExtensionWriterResult::Skip
     }
+
+    fn handle(&mut self, msg: HandshakeMessage, d: &[u8]) -> ExtensionHandlerResult {
+        self.0.borrow_mut().handle(msg, d)
+    }
 }
 
 /// Overwrite the QUIC transport parameters extension handler in TLS
-/// with one that does not write an extension.
-/// Must be called before the client writes its `ClientHello`.
-fn omit_transport_parameters(client: &mut Connection) {
-    client
-        .crypto
+/// with one that does not write its own extension.
+/// Must be called before the connection writes its handshake message.
+fn omit_transport_parameters(conn: &mut Connection) {
+    let handler = OmitExtension(Rc::clone(&conn.tps) as _);
+    conn.crypto
         .tls_mut()
-        .extension_handler(0x39, Rc::new(RefCell::new(OmitExtension)))
+        .extension_handler(0x39, Rc::new(RefCell::new(handler)))
         .unwrap();
 }
 
@@ -2737,35 +2742,11 @@ fn client_omits_transport_parameters_0rtt() {
     assert_error(&server, &CloseReason::Transport(Error::CryptoAlert(109)));
 }
 
-/// Handles the peer's transport parameters, but omits writing its own extension.
-struct OmitOwnExtension(Rc<RefCell<dyn ExtensionHandler>>);
-
-impl ExtensionHandler for OmitOwnExtension {
-    fn write(&mut self, _: HandshakeMessage, _: bool, _: &mut [u8]) -> ExtensionWriterResult {
-        ExtensionWriterResult::Skip
-    }
-
-    fn handle(&mut self, msg: HandshakeMessage, d: &[u8]) -> ExtensionHandlerResult {
-        self.0.borrow_mut().handle(msg, d)
-    }
-}
-
-/// Overwrite the server's QUIC transport parameters extension handler so it
-/// still reads the client's extension, but omits its own in `EncryptedExtensions`.
-fn omit_server_transport_parameters(server: &mut Connection) {
-    let handler = OmitOwnExtension(Rc::clone(&server.tps) as _);
-    server
-        .crypto
-        .tls_mut()
-        .extension_handler(0x39, Rc::new(RefCell::new(handler)))
-        .unwrap();
-}
-
 #[test]
 fn server_omits_transport_parameters() {
     let mut client = default_client();
     let mut server = default_server();
-    omit_server_transport_parameters(&mut server);
+    omit_transport_parameters(&mut server);
 
     let ch1 = client.process_output(now()).dgram();
     let ch2 = client.process_output(now()).dgram();
@@ -2793,7 +2774,7 @@ fn server_omits_transport_parameters_resumption() {
     let mut client = default_client();
     client.enable_resumption(now(), token).unwrap();
     let mut server = resumed_server(&client);
-    omit_server_transport_parameters(&mut server);
+    omit_transport_parameters(&mut server);
     let alert = Error::CryptoAlert(109); // missing_extension
     connect_fail(
         &mut client,

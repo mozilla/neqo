@@ -3380,24 +3380,11 @@ impl Connection {
             .crypto
             .handshake(now, space, data)
             .map_err(|e| self.tps.borrow_mut().take_error().unwrap_or(e))?;
-        // A client only reaches server authentication or handshake completion after
-        // EncryptedExtensions, which must carry transport parameters (RFC 9001 Section 8.2).
-        if self.role == Role::Client
-            && matches!(
-                tls_state,
-                HandshakeState::AuthenticationPending
-                    | HandshakeState::EchFallbackAuthenticationPending(_)
-                    | HandshakeState::Complete(_)
-            )
-            && self.tps.borrow().remote_handshake().is_none()
-        {
-            warn!("[{self}] No transport parameters, closing connection");
-            return Err(Error::CryptoAlert(109)); // missing_extension
-        }
         match tls_state {
             HandshakeState::Authenticated(_) | HandshakeState::InProgress => (),
             HandshakeState::AuthenticationPending => {
                 if !was_authentication_pending {
+                    self.validate_transport_parameters()?;
                     self.events.authentication_needed();
                 }
             }
@@ -3406,6 +3393,7 @@ impl Connection {
                 .ech_fallback_authentication_needed(public_name.clone()),
             HandshakeState::Complete(_) => {
                 if !self.state.connected() {
+                    self.validate_transport_parameters()?;
                     self.set_connected(now)?;
                 }
             }
@@ -3440,6 +3428,16 @@ impl Connection {
             }
         }
 
+        Ok(())
+    }
+
+    /// Validate that a client has received the server's transport parameters
+    /// before proceeding past authentication or handshake completion.
+    fn validate_transport_parameters(&self) -> Res<()> {
+        if self.role == Role::Client && self.tps.borrow().remote_handshake().is_none() {
+            warn!("[{self}] No transport parameters, closing connection");
+            return Err(Error::CryptoAlert(109)); // missing_extension
+        }
         Ok(())
     }
 
