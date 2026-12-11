@@ -741,7 +741,7 @@ pub struct SendStream {
     writable_event_low_watermark: NonZeroUsize,
     /// Pending `needed_space` from a blocked `send_atomic` call while `send_buf` still had unsent
     /// data.
-    blocked_needed: Option<usize>,
+    blocked_needed: Option<NonZeroUsize>,
 }
 
 impl SendStream {
@@ -1315,12 +1315,28 @@ impl SendStream {
     pub fn mark_as_sent(&mut self, offset: u64, len: usize, fin: bool) {
         self.bytes_sent = max(self.bytes_sent, offset + to_u64(len));
 
-        if let Some(buf) = self.state.tx_buf_mut() {
-            buf.mark_as_sent(offset, len);
-            if buf.is_empty() {
-                let needed = self.blocked_needed.take().unwrap_or(0);
-                self.send_blocked_if_space_needed(needed);
+        if let State::Send {
+            fc,
+            conn_fc,
+            send_buf,
+            ..
+        } = &mut self.state
+        {
+            send_buf.mark_as_sent(offset, len);
+            let needed = self.blocked_needed.map_or(0, NonZeroUsize::get);
+            let stream_blocked = fc.available() <= needed;
+            let conn_blocked = conn_fc.borrow().available() <= needed;
+            if (stream_blocked || conn_blocked) && send_buf.is_empty() {
+                self.blocked_needed = None;
+                if stream_blocked {
+                    fc.blocked();
+                }
+                if conn_blocked {
+                    conn_fc.borrow_mut().blocked();
+                }
             }
+        } else if let Some(buf) = self.state.tx_buf_mut() {
+            buf.mark_as_sent(offset, len);
         }
 
         if fin && let State::DataSent { fin_sent, .. } = &mut self.state {
@@ -1519,10 +1535,9 @@ impl SendStream {
                 if self.state.tx_buf_mut().is_none_or(TxBuffer::is_empty) {
                     self.send_blocked_if_space_needed(buf.len());
                 } else {
-                    self.blocked_needed = Some(
-                        self.blocked_needed
-                            .map_or(buf.len(), |prev| prev.max(buf.len())),
-                    );
+                    let needed = NonZeroUsize::new(buf.len()).expect("buf is non-empty");
+                    self.blocked_needed =
+                        Some(self.blocked_needed.map_or(needed, |prev| prev.max(needed)));
                 }
                 return Ok(0);
             }
@@ -4114,6 +4129,7 @@ mod tests {
         assert_eq!(s.send(b"ab").unwrap(), 2);
         // Atomic write of 3 bytes cannot fit in remaining 2 bytes, but "ab" is still unsent.
         assert_eq!(s.send_atomic(b"cde").unwrap(), 0);
+        assert_eq!(s.send_atomic(b"cdef").unwrap(), 0);
 
         let mut builder =
             packet::Builder::short(Encoder::default(), false, None::<&[u8]>, packet::LIMIT);

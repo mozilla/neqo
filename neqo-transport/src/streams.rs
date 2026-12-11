@@ -298,9 +298,9 @@ impl Streams {
             self.sender_fc
                 .borrow_mut()
                 .write_frames(builder, tokens, stats);
-            if builder.is_full() {
-                return;
-            }
+        }
+        if builder.is_full() {
+            return;
         }
 
         // Send `MAX_DATA` as necessary.
