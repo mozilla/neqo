@@ -4,7 +4,7 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
-use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+use std::{cell::RefCell, collections::VecDeque, fmt::Debug, rc::Rc};
 
 /// A shared FIFO of events. Clones share the same underlying queue.
 #[derive(Debug)]
@@ -34,15 +34,31 @@ impl<T> Queue<T> {
         self.events.borrow_mut().push_back(event);
     }
 
+    /// Determine whether an equal event is queued.
+    fn contains(&self, event: &T) -> bool
+    where
+        T: PartialEq,
+    {
+        self.events.borrow().contains(event)
+    }
+
+    /// Append `event`, which must not already be queued; checked only in debug builds.
+    pub fn push_new(&self, event: T)
+    where
+        T: PartialEq + Debug,
+    {
+        debug_assert!(!self.contains(&event), "{event:?} already queued");
+        self.push(event);
+    }
+
     /// Append `event` unless an equal event is already queued.
     /// An existing equal event keeps its place in the queue.
     pub fn push_unique(&self, event: T)
     where
         T: PartialEq,
     {
-        let mut q = self.events.borrow_mut();
-        if !q.contains(&event) {
-            q.push_back(event);
+        if !self.contains(&event) {
+            self.push(event);
         }
     }
 

@@ -1532,3 +1532,40 @@ fn uni_stream_cleaned_up_after_stop_sending_acked_with_final_size_known() {
 
     client.stream_create(StreamType::UniDi).unwrap();
 }
+
+/// A STREAM frame implicitly opens all lower-numbered streams of its type (RFC 9000, Section 3.2).
+/// A STREAM frame for a stream beyond the stream limit is a `STREAM_LIMIT_ERROR`.
+#[test]
+fn stream_frame_opens_lower_streams() {
+    const STREAMS: u64 = 1_000;
+    let mut client = default_client();
+    let mut server =
+        new_server(ConnectionParameters::default().max_streams(StreamType::BiDi, STREAMS));
+    connect(&mut client, &mut server);
+    server.events().for_each(drop);
+
+    let client_bidi_stream = |index: u64| StreamId::new(index * 4);
+    let send_stream_frame = |client: &mut Connection, server: &mut Connection, index| {
+        let frame = vec![FrameType::Stream.into(), client_bidi_stream(index).as_u64()];
+        let dgram = send_with_extra(client, Writer(frame), now());
+        server.process_input(dgram, now());
+    };
+
+    send_stream_frame(&mut client, &mut server, STREAMS - 1);
+    let (mut opened, mut writable) = (Vec::new(), Vec::new());
+    for e in server.events() {
+        match e {
+            ConnectionEvent::NewStream { stream_id } if stream_id.is_bidi() => {
+                opened.push(stream_id);
+            }
+            ConnectionEvent::SendStreamWritable { stream_id } => writable.push(stream_id),
+            _ => {}
+        }
+    }
+    let expected: Vec<_> = (0..STREAMS).map(client_bidi_stream).collect();
+    assert_eq!(opened, expected);
+    assert_eq!(writable, expected);
+
+    send_stream_frame(&mut client, &mut server, STREAMS);
+    assert_error(&server, &CloseReason::Transport(Error::StreamLimit));
+}
