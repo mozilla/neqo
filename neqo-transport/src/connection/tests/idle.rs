@@ -4,10 +4,7 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
-use std::{
-    num::NonZeroUsize,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use neqo_common::Encoder;
 use test_fixture::now;
@@ -835,7 +832,9 @@ fn keep_alive_no_unnecessary_ping() {
 
 #[test]
 fn keep_alive_with_unresponsive_server() {
-    let mut client = default_client();
+    // Test idle timeout with black-hole detection disabled.
+    // The black-hole case is covered by `declare_broken_after_max_pto`.
+    let mut client = new_client(ConnectionParameters::default().max_pto(None));
     let mut server = default_server();
     connect(&mut client, &mut server);
 
@@ -852,7 +851,14 @@ fn keep_alive_with_unresponsive_server() {
         }
     }
     // Connection should be closed due to idle timeout.
-    assert!(matches!(client.state(), State::Closed(_)));
+    assert!(
+        matches!(
+            client.state(),
+            State::Closed(CloseReason::Transport(Error::IdleTimeout))
+        ),
+        "expected IdleTimeout, got {:?}",
+        client.state()
+    );
 }
 
 /// A connection whose packets are all dropped (a black hole) is declared broken
@@ -860,15 +866,14 @@ fn keep_alive_with_unresponsive_server() {
 /// timeout would have.
 #[test]
 fn declare_broken_after_max_pto() {
-    const MAX_PTO: usize = 7;
+    const MAX_PTO: usize = ConnectionParameters::DEFAULT_MAX_PTO.get();
     // For this test to prove anything, the whole PTO backoff ladder must fit inside
     // the idle timeout; otherwise "closed before the idle timeout" is vacuously true.
     // This checks the *last* PTO interval (a conservative sufficient condition, since
     // the 3*RTT factor overestimates the actual PTO in a zero-jitter test).
     assert!(DEFAULT_RTT * (1_u32 << (MAX_PTO - 1)) * 3 < default_timeout());
 
-    let mut client =
-        new_client(ConnectionParameters::default().max_pto(NonZeroUsize::new(MAX_PTO)));
+    let mut client = default_client();
     let mut server = default_server();
     let start = connect_rtt_idle(&mut client, &mut server, DEFAULT_RTT);
 
@@ -920,13 +925,11 @@ fn declare_broken_after_max_pto() {
 /// connection is covered by `declare_broken_after_max_pto`.
 #[test]
 fn max_pto_counter_resets_on_ack() {
-    const MAX_PTO: usize = 7;
-    let mut client =
-        new_client(ConnectionParameters::default().max_pto(NonZeroUsize::new(MAX_PTO)));
+    let mut client = default_client();
     let mut server = default_server();
     let mut now = connect_rtt_idle(&mut client, &mut server, DEFAULT_RTT);
 
-    // Black-hole a flight and let a couple of PTOs fire, staying below MAX_PTO.
+    // Black-hole a flight and let a couple of PTOs fire, staying below DEFAULT_MAX_PTO.
     drop(send_something(&mut client, now));
     while client.loss_recovery.pto_count() < 2 {
         let cb = loop {
