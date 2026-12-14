@@ -832,7 +832,9 @@ fn keep_alive_no_unnecessary_ping() {
 
 #[test]
 fn keep_alive_with_unresponsive_server() {
-    let mut client = default_client();
+    // Test idle timeout with black-hole detection disabled.
+    // The black-hole case is covered by `declare_broken_after_max_pto`.
+    let mut client = new_client(ConnectionParameters::default().max_pto(None));
     let mut server = default_server();
     connect(&mut client, &mut server);
 
@@ -848,13 +850,13 @@ fn keep_alive_with_unresponsive_server() {
             now += t;
         }
     }
-    // Black-hole detection closes the connection before the idle timeout.
+    // Connection should be closed due to idle timeout.
     assert!(
         matches!(
             client.state(),
-            State::Closed(CloseReason::Transport(Error::TooManyPtos))
+            State::Closed(CloseReason::Transport(Error::IdleTimeout))
         ),
-        "expected TooManyPtos, got {:?}",
+        "expected IdleTimeout, got {:?}",
         client.state()
     );
 }
