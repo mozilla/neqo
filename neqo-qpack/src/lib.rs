@@ -256,4 +256,11 @@ mod tests {
     fn max_decoder_table_size_enforced() {
         _ = Settings::default().max_table_size_decoder(1 << 30);
     }
+
+    #[test]
+    fn use_huffman_setting() {
+        assert!(Settings::default().get_use_huffman());
+        assert!(!Settings::default().use_huffman(false).get_use_huffman());
+        assert!(Settings::default().use_huffman(true).get_use_huffman());
+    }
 }
