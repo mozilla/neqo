@@ -12,7 +12,7 @@ use std::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
     fmt::{self, Display, Formatter},
     mem,
-    num::NonZeroUsize,
+    num::{NonZeroU64, NonZeroUsize},
     ops::Add,
     rc::Rc,
 };
@@ -740,7 +740,7 @@ pub struct SendStream {
     send_group: Option<SendGroupId>,
     writable_event_low_watermark: NonZeroUsize,
     /// Highest stream offset attempted by a write (`send` or `send_atomic`).
-    largest_send_offset: u64,
+    attempted_send_offset: u64,
 }
 
 impl SendStream {
@@ -765,7 +765,7 @@ impl SendStream {
             fair: false,
             send_group: None,
             writable_event_low_watermark: NonZeroUsize::MIN,
-            largest_send_offset: 0,
+            attempted_send_offset: 0,
         };
         if ss.avail() > 0 {
             ss.conn_events.send_stream_writable(stream_id);
@@ -1317,7 +1317,7 @@ impl SendStream {
         if let Some(buf) = self.state.tx_buf_mut() {
             buf.mark_as_sent(offset, len);
         }
-        self.check_blocked(true);
+        self.check_blocked(None);
 
         if fin && let State::DataSent { fin_sent, .. } = &mut self.state {
             *fin_sent = true;
@@ -1475,27 +1475,39 @@ impl SendStream {
         self.send_internal(buf, true)
     }
 
-    const fn mark_largest_send_offset(&mut self, offset: u64) {
-        self.largest_send_offset = offset;
+    const fn mark_attempted_send_offset(&mut self, offset: u64) {
+        self.attempted_send_offset = offset;
     }
 
-    fn check_blocked(&mut self, defer_if_unsent: bool) {
-        if let State::Send {
+    fn check_blocked(&mut self, attempted_len: Option<NonZeroU64>) {
+        // Ignore streams already in `DataSent` (closed); any remaining connection-level
+        // blocking is handled by active streams.
+        let State::Send {
             fc,
             conn_fc,
             send_buf,
             ..
         } = &mut self.state
-        {
-            let written = send_buf.used();
-            if defer_if_unsent && self.bytes_sent < written {
-                return;
-            }
-            let needed = max(self.largest_send_offset.saturating_sub(written), 1);
-            if to_u64(fc.available()) < needed {
+        else {
+            return;
+        };
+
+        let written = send_buf.used();
+        let conn_avail = conn_fc.borrow().limit() - conn_fc.borrow().used();
+        if let Some(len) = attempted_len {
+            let buffered = written - self.bytes_sent;
+            if self.bytes_sent.saturating_add(len.get()) > fc.limit() {
                 fc.blocked();
             }
-            if to_u64(conn_fc.borrow().available()) < needed {
+            if len.get() > conn_avail.saturating_add(buffered) {
+                conn_fc.borrow_mut().blocked();
+            }
+        } else if self.bytes_sent >= written {
+            if self.attempted_send_offset > fc.limit() {
+                fc.blocked();
+            }
+            let needed = self.attempted_send_offset.saturating_sub(written);
+            if needed > conn_avail {
                 conn_fc.borrow_mut().blocked();
             }
         }
@@ -1522,37 +1534,43 @@ impl SendStream {
             return Err(Error::FinalSize);
         }
 
-        let buf = if self.avail() == 0 {
-            return Ok(0);
-        } else if self.avail() < buf.len() {
-            if atomic {
-                let attempted = self.bytes_written() + to_u64(buf.len());
-                self.mark_largest_send_offset(max(self.largest_send_offset, attempted));
-                self.check_blocked(false);
-                return Ok(0);
-            }
-
-            &buf[..self.avail()]
+        let avail = self.avail();
+        let (to_send, overflow) = if avail < buf.len() {
+            let overflow = if atomic {
+                to_u64(buf.len())
+            } else {
+                1 // ordinary writes block on a single byte
+            };
+            (if atomic { 0 } else { avail }, Some(overflow))
         } else {
-            buf
+            (buf.len(), None)
         };
 
-        let (sent, written) = match &mut self.state {
-            State::Ready { .. } => unreachable!(),
-            State::Send {
+        let sent = if to_send > 0 {
+            let State::Send {
                 fc,
                 conn_fc,
                 send_buf,
                 ..
-            } => {
-                let sent = send_buf.send(buf);
-                fc.consume(sent);
-                conn_fc.borrow_mut().consume(sent);
-                (sent, send_buf.used())
-            }
-            _ => return Err(Error::FinalSize),
+            } = &mut self.state
+            else {
+                return Err(Error::FinalSize);
+            };
+            let sent = send_buf.send(&buf[..to_send]);
+            fc.consume(sent);
+            conn_fc.borrow_mut().consume(sent);
+            sent
+        } else {
+            0
         };
-        self.mark_largest_send_offset(written);
+
+        if let Some(overflow) = overflow {
+            let attempted = self.bytes_written() + overflow;
+            self.mark_attempted_send_offset(attempted);
+            self.check_blocked(NonZeroU64::new(overflow));
+        } else {
+            self.mark_attempted_send_offset(self.bytes_written());
+        }
         Ok(sent)
     }
 
@@ -1567,14 +1585,10 @@ impl SendStream {
                 });
             }
             State::Send {
-                conn_fc,
                 send_buf,
                 committed,
                 ..
             } => {
-                if conn_fc.borrow().available() == 0 {
-                    conn_fc.borrow_mut().blocked();
-                }
                 let owned_buf = mem::replace(send_buf, TxBuffer::new());
                 let committed = *committed;
                 self.state.transition(State::DataSent {
@@ -4116,15 +4130,108 @@ mod tests {
     }
 
     #[test]
-    fn data_blocked_atomic_immediate_and_reset_on_smaller_send() {
-        let conn_fc = connection_fc(20);
-        let conn_events = ConnectionEvents::default();
+    fn data_blocked_atomic_scenarios() {
+        let mut builder =
+            packet::Builder::short(Encoder::default(), false, None::<&[u8]>, packet::LIMIT);
+        let mut tokens = recovery::Tokens::new();
+        let mut stats = FrameStats::default();
 
-        let stream_id = StreamId::from(4);
-        let mut s = SendStream::new(stream_id, 10, Rc::clone(&conn_fc), conn_events);
+        // Scenario (a): buffered = 0, limit = 10, atomic write 12 -> immediate BLOCKED.
+        let mut s = SendStream::new(
+            StreamId::from(4),
+            10,
+            connection_fc(20),
+            ConnectionEvents::default(),
+        );
+        assert_eq!(s.send_atomic(&[b'a'; 12]).unwrap(), 0);
+        s.write_blocked_frame(
+            TransmissionPriority::default(),
+            &mut builder,
+            &mut tokens,
+            &mut stats,
+        );
+        assert_eq!(stats.stream_data_blocked, 1);
 
-        assert_eq!(s.send(b"ab").unwrap(), 2);
-        // Atomic write of 9 bytes exceeds the remaining 8 bytes and queues STREAM_DATA_BLOCKED.
+        // Scenario (b): buffered = 3, limit = 10, atomic write 9 (in 8..=10)
+        // -> no frame immediately; BLOCKED emitted only after buffered data drains.
+        let mut s = SendStream::new(
+            StreamId::from(8),
+            10,
+            connection_fc(20),
+            ConnectionEvents::default(),
+        );
+        assert_eq!(s.send(b"123").unwrap(), 3);
+        assert_eq!(s.send_atomic(&[b'b'; 9]).unwrap(), 0);
+        s.write_blocked_frame(
+            TransmissionPriority::default(),
+            &mut builder,
+            &mut tokens,
+            &mut stats,
+        );
+        assert_eq!(stats.stream_data_blocked, 1);
+        s.mark_as_sent(0, 3, false);
+        s.write_blocked_frame(
+            TransmissionPriority::default(),
+            &mut builder,
+            &mut tokens,
+            &mut stats,
+        );
+        assert_eq!(stats.stream_data_blocked, 2);
+
+        // Scenario (c): buffered = 3, limit = 10, atomic write 7 -> no frame before or after send.
+        let mut s = SendStream::new(
+            StreamId::from(12),
+            10,
+            connection_fc(20),
+            ConnectionEvents::default(),
+        );
+        assert_eq!(s.send(b"123").unwrap(), 3);
+        assert_eq!(s.send_atomic(&[b'c'; 7]).unwrap(), 7);
+        s.write_blocked_frame(
+            TransmissionPriority::default(),
+            &mut builder,
+            &mut tokens,
+            &mut stats,
+        );
+        assert_eq!(stats.stream_data_blocked, 2);
+        s.mark_as_sent(0, 10, false);
+        s.write_blocked_frame(
+            TransmissionPriority::default(),
+            &mut builder,
+            &mut tokens,
+            &mut stats,
+        );
+        assert_eq!(stats.stream_data_blocked, 2);
+
+        // Scenario (d): buffered = 3, limit = 10, atomic write 11 -> immediate BLOCKED.
+        let mut s = SendStream::new(
+            StreamId::from(16),
+            10,
+            connection_fc(20),
+            ConnectionEvents::default(),
+        );
+        assert_eq!(s.send(b"123").unwrap(), 3);
+        assert_eq!(s.send_atomic(&[b'd'; 11]).unwrap(), 0);
+        s.write_blocked_frame(
+            TransmissionPriority::default(),
+            &mut builder,
+            &mut tokens,
+            &mut stats,
+        );
+        assert_eq!(stats.stream_data_blocked, 3);
+    }
+
+    #[test]
+    fn data_blocked_atomic_reset_on_smaller_send() {
+        let mut s = SendStream::new(
+            StreamId::from(4),
+            10,
+            connection_fc(20),
+            ConnectionEvents::default(),
+        );
+        assert_eq!(s.send(b"abc").unwrap(), 3);
+
+        // Failed 9-byte atomic attempt would need offset 12, deferred while 3 bytes are buffered.
         assert_eq!(s.send_atomic(b"123456789").unwrap(), 0);
 
         let mut builder =
@@ -4137,66 +4244,34 @@ mod tests {
             &mut tokens,
             &mut stats,
         );
-        assert_eq!(stats.stream_data_blocked, 1);
+        assert_eq!(stats.stream_data_blocked, 0);
 
-        // Raising the limit to 11 gives 9 bytes available (exact match for the 9-byte attempt),
-        // so draining buffered bytes must not emit STREAM_DATA_BLOCKED(11).
-        s.set_max_stream_data(11);
-        s.mark_as_sent(0, 2, false);
-        s.write_blocked_frame(
-            TransmissionPriority::default(),
-            &mut builder,
-            &mut tokens,
-            &mut stats,
-        );
-        assert_eq!(stats.stream_data_blocked, 1);
-
-        // Another failed 10-byte atomic write queues STREAM_DATA_BLOCKED(11), then raising to 12
-        // and completing a smaller 2-byte write resets largest_send_offset to 4.
-        assert_eq!(s.send_atomic(b"0123456789").unwrap(), 0);
-        s.write_blocked_frame(
-            TransmissionPriority::default(),
-            &mut builder,
-            &mut tokens,
-            &mut stats,
-        );
-        assert_eq!(stats.stream_data_blocked, 2);
-
+        // Raising the limit to 12 covers the 3 buffered bytes + 9-byte attempt, so draining emits
+        // nothing.
         s.set_max_stream_data(12);
-        assert_eq!(s.send_atomic(b"xy").unwrap(), 2);
-        s.mark_as_sent(2, 2, false);
+        s.mark_as_sent(0, 3, false);
         s.write_blocked_frame(
             TransmissionPriority::default(),
             &mut builder,
             &mut tokens,
             &mut stats,
         );
-        assert_eq!(stats.stream_data_blocked, 2);
-    }
+        assert_eq!(stats.stream_data_blocked, 0);
 
-    #[test]
-    fn data_blocked_preserved_across_close() {
-        let conn_fc = connection_fc(10);
-        let conn_events = ConnectionEvents::default();
-
-        let stream_id = StreamId::from(4);
-        let mut s = SendStream::new(stream_id, 20, Rc::clone(&conn_fc), conn_events);
-
-        // Buffer up to the 10-byte connection limit, transmit 5 bytes, then close.
-        assert_eq!(s.send(b"0123456789").unwrap(), 10);
-        s.mark_as_sent(0, 5, false);
-        s.close();
-
-        // Transmit the remaining 5 bytes; conn_fc must still emit DATA_BLOCKED.
-        s.mark_as_sent(5, 5, true);
-        let mut builder =
-            packet::Builder::short(Encoder::default(), false, None::<&[u8]>, packet::LIMIT);
-        let mut tokens = recovery::Tokens::new();
-        let mut stats = FrameStats::default();
-        conn_fc
-            .borrow_mut()
-            .write_frames(&mut builder, &mut tokens, &mut stats);
-        assert_eq!(stats.data_blocked, 1);
+        // Buffer 2 bytes (written = 5), then attempt an 8-byte atomic write (3 + 8 <= 12, so
+        // blocked is deferred for offset 13). A subsequent 1-byte write replaces
+        // attempted_send_offset with 6 (clearing 13), so draining emits nothing.
+        assert_eq!(s.send_atomic(b"xy").unwrap(), 2);
+        assert_eq!(s.send_atomic(b"01234567").unwrap(), 0);
+        assert_eq!(s.send_atomic(b"z").unwrap(), 1);
+        s.mark_as_sent(3, 3, false);
+        s.write_blocked_frame(
+            TransmissionPriority::default(),
+            &mut builder,
+            &mut tokens,
+            &mut stats,
+        );
+        assert_eq!(stats.stream_data_blocked, 0);
     }
 
     #[test]
