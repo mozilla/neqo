@@ -272,18 +272,24 @@ impl LossRecoverySpace {
 
     /// Remove all newly acknowledged packets.
     /// Returns all the acknowledged packets, with the largest packet number first.
-    /// ...and a boolean indicating if any of those packets were ack-eliciting.
+    /// ...and the largest newly acknowledged packet that was ACK-eliciting.
     /// This operates more efficiently because it assumes that the input is sorted
     /// in the order that an ACK frame is (from the top).
-    fn remove_acked<R>(&mut self, acked_ranges: R, stats: &mut Stats) -> (Vec<sent::Packet>, bool)
+    fn remove_acked<R>(
+        &mut self,
+        acked_ranges: R,
+        stats: &mut Stats,
+    ) -> (Vec<sent::Packet>, Option<sent::Packet>)
     where
         R: IntoIterator<Item = RangeInclusive<packet::Number>>,
     {
         let acked = self.sent_packets.take_ranges(acked_ranges);
-        let mut eliciting = false;
+        let mut largest_ack_eliciting = None;
         for p in &acked {
             self.remove_packet(p);
-            eliciting |= p.ack_eliciting();
+            if largest_ack_eliciting.is_none() && p.ack_eliciting() {
+                largest_ack_eliciting = Some(p.clone());
+            }
             if p.lost() {
                 stats.late_ack += 1;
                 if let Some(reduced) = stats.lost.checked_sub(1) {
@@ -304,7 +310,7 @@ impl LossRecoverySpace {
                 stats.pto_ack += 1;
             }
         }
-        (acked, eliciting)
+        (acked, largest_ack_eliciting)
     }
 
     /// Remove all tracked packets from the space.
@@ -662,7 +668,7 @@ impl Loss {
             return (Vec::new(), Vec::new());
         };
 
-        let (acked_packets, any_ack_eliciting) =
+        let (acked_packets, largest_ack_eliciting) =
             space.remove_acked(acked_ranges, &mut self.stats.borrow_mut());
         let Some(largest_acked_pkt) = acked_packets.first() else {
             // No new information.
@@ -677,10 +683,12 @@ impl Loss {
             // If the largest acknowledged is newly acked and any newly acked
             // packet was ack-eliciting, update the RTT. (-recovery 5.1)
             space.largest_acked_sent_time = Some(largest_acked_pkt.time_sent());
-            if any_ack_eliciting && largest_acked_pkt.on_primary_path() {
+            if let Some(largest_ack_eliciting) = largest_ack_eliciting
+                && largest_ack_eliciting.on_primary_path()
+            {
                 self.rtt_sample(
                     primary_path.borrow_mut().rtt_mut(),
-                    largest_acked_pkt.time_sent(),
+                    largest_ack_eliciting.time_sent(),
                     now,
                     ack_delay,
                 );
@@ -1362,6 +1370,43 @@ mod tests {
         ack(&mut lr, 0, rtt);
         assert_rtts(&lr, rtt, rtt, rtt / 2, rtt);
         assert_no_sent_times(&lr);
+    }
+
+    #[test]
+    fn rtt_uses_largest_ack_eliciting_packet() {
+        let mut lr = Fixture::default();
+        lr.on_packet_sent(
+            sent::Packet::new(
+                packet::Type::Short,
+                0,
+                pn_time(0),
+                true,
+                recovery::Tokens::new(),
+                ON_SENT_SIZE,
+            ),
+            pn_time(0),
+        );
+        lr.on_packet_sent(
+            sent::Packet::new(
+                packet::Type::Short,
+                1,
+                pn_time(1),
+                false,
+                recovery::Tokens::new(),
+                ON_SENT_SIZE,
+            ),
+            pn_time(1),
+        );
+
+        lr.on_ack_received(
+            PacketNumberSpace::ApplicationData,
+            vec![0..=1],
+            None,
+            Duration::ZERO,
+            pn_time(1) + ms(100),
+        );
+
+        assert_eq!(lr.path.borrow().rtt().latest_rtt(), ms(107));
     }
 
     /// Send `n` packets (using PACING), then acknowledge the first.
