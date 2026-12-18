@@ -293,8 +293,13 @@ impl Streams {
         now: Instant,
         rtt: Duration,
     ) {
-        // Send `DATA_BLOCKED` as necessary, once no stream has unsent data left.
-        if self.sender_fc.borrow().is_blocked() && !self.send.has_unsent_data() {
+        // Rejected writes remain pending even when they could not be buffered.
+        // Wait for all buffered data to drain before sending DATA_BLOCKED, since
+        // connection credit is shared across streams.
+        if self.sender_fc.borrow().is_blocked()
+            && self.send.has_pending_data()
+            && !self.send.has_unsent_data()
+        {
             self.sender_fc
                 .borrow_mut()
                 .write_frames(builder, tokens, stats);
