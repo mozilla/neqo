@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use neqo_common::{Datagram, Decoder, Dscp, Encoder, event::Provider as _};
 use test_fixture::{
+    SharedVec,
     assertions::{self, assert_initial, assert_version},
     datagram, now, split_datagram, strip_padding,
 };
@@ -15,7 +16,7 @@ use test_fixture::{
 use super::{
     super::{CloseReason, Connection, ConnectionEvent, Output, State, ZeroRttState},
     CryptoWriter, connect, connect_fail, default_client, default_server, exchange_ticket,
-    new_client, new_server, send_something, v1_only,
+    new_client, new_client_with_qlog, new_server, new_server_with_qlog, send_something, v1_only,
 };
 #[cfg(not(feature = "disable-encryption"))]
 use super::{assert_error, forged_server_initial};
@@ -42,6 +43,22 @@ const OTHER_VERSION: Wire = 0xff00_001d;
 pub fn assert_dscp(stats: &Stats) {
     assert_eq!(stats.dscp_rx[Dscp::Cs0], stats.packets_rx);
 }
+
+/// Drop `conn` and check how its qlog describes the version error that closed it.
+fn assert_qlog_version_mismatch(conn: Connection, log: &SharedVec, expected: &str) {
+    drop(conn);
+    let log = log.to_string();
+    let closed: Vec<_> = log
+        .lines()
+        .filter(|l| l.contains("connection_closed"))
+        .collect();
+    assert_eq!(closed.len(), 1, "{log}");
+    assert!(closed[0].contains(expected), "{}", closed[0]);
+}
+
+const QLOG_VN_RECEIVED: &str = r#""data":{"initiator":"remote","trigger":"version_mismatch"}"#;
+const QLOG_VN_LOCAL: &str =
+    r#""data":{"initiator":"local","error_code":17,"trigger":"version_mismatch"}"#;
 
 #[test]
 fn unknown_version() {
@@ -138,7 +155,7 @@ fn version_negotiation_version0() {
 
 #[test]
 fn version_negotiation_only_reserved() {
-    let mut client = default_client();
+    let (mut client, log) = new_client_with_qlog(ConnectionParameters::default());
     // Start the handshake.
     let initial_pkt = client
         .process_output(now())
@@ -157,6 +174,7 @@ fn version_negotiation_only_reserved() {
         _ => panic!("Invalid client state"),
     }
     assert_dscp(&client.stats());
+    assert_qlog_version_mismatch(client, &log, QLOG_VN_RECEIVED);
 }
 
 #[test]
@@ -363,8 +381,9 @@ fn compatible_downgrade_resumed() {
 fn invalid_server_version() {
     let mut client =
         new_client(ConnectionParameters::default().versions(Version::Version1, Version::all()));
-    let mut server =
-        new_server(ConnectionParameters::default().versions(Version::Version2, Version::all()));
+    let (mut server, log) = new_server_with_qlog(
+        ConnectionParameters::default().versions(Version::Version2, Version::all()),
+    );
 
     let dgram = client.process_output(now()).dgram();
     let dgram2 = client.process_output(now()).dgram();
@@ -383,6 +402,7 @@ fn invalid_server_version() {
         }
         _ => panic!("invalid server state"),
     }
+    assert_qlog_version_mismatch(server, &log, QLOG_VN_LOCAL);
 }
 
 #[test]
@@ -446,7 +466,7 @@ fn invalid_current_version_server() {
 /// The server chooses a version that the client knows but did not offer.
 #[test]
 fn chosen_version_not_offered_by_client() {
-    let mut client = new_client(v1_only());
+    let (mut client, log) = new_client_with_qlog(v1_only());
     let mut server = new_server(v1_only());
     server
         .set_local_tparam(
@@ -464,6 +484,11 @@ fn chosen_version_not_offered_by_client() {
         Error::VersionNegotiation,
         Error::Peer(Error::VersionNegotiation.code()),
     );
+
+    // The client is closing. Let that finish, so that the closure is logged.
+    drop(client.process_output(now() + AT_LEAST_PTO * 3));
+    assert!(matches!(client.state(), State::Closed(_)));
+    assert_qlog_version_mismatch(client, &log, QLOG_VN_LOCAL);
 }
 
 /// Sets the client's Version Information to `current` and `other`; the server rejects it.

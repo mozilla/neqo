@@ -342,9 +342,23 @@ pub fn recovery_parameters_set(
     );
 }
 
-pub fn connection_closed(qlog: &mut Qlog, close_reason: &CloseReason, now: Instant) {
+/// `received_vn` is whether a Version Negotiation packet from the peer closed the connection.
+pub fn connection_closed(
+    qlog: &mut Qlog,
+    close_reason: &CloseReason,
+    received_vn: bool,
+    now: Instant,
+) {
     qlog.add_event_at(
-        || Some(EventData::QuicConnectionClosed(close_reason.into())),
+        || {
+            let mut closed = ConnectionClosed::from(close_reason);
+            if received_vn {
+                // No CONNECTION_CLOSE is sent, so there is no error code.
+                closed.error_code = None;
+                closed.initiator = Some(TransportInitiator::Remote);
+            }
+            Some(EventData::QuicConnectionClosed(closed))
+        },
         now,
     );
 }
@@ -843,9 +857,9 @@ impl From<&CloseReason> for ConnectionClosed {
                 Some(TransportInitiator::Remote),
             ),
             CloseReason::Transport(e) if *e == crate::Error::VersionNegotiation => (
-                None,
+                Some(e.code()),
                 Some(ConnectionClosedTrigger::VersionMismatch),
-                Some(TransportInitiator::Remote),
+                Some(TransportInitiator::Local),
             ),
             CloseReason::Transport(e) if *e == crate::Error::None => (
                 None,
@@ -956,9 +970,9 @@ mod tests {
             ),
             (
                 CloseReason::Transport(Error::VersionNegotiation),
-                None,
+                Some(0x11),
                 ConnectionClosedTrigger::VersionMismatch,
-                TransportInitiator::Remote,
+                TransportInitiator::Local,
             ),
             (
                 CloseReason::Transport(Error::None),
