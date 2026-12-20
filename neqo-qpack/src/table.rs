@@ -268,15 +268,14 @@ impl HeaderTable {
             "[{self}] reduce table to {reduce}, currently used:{}",
             self.used,
         );
-        while let Some(e) = self.dynamic.back() {
-            if self.used <= reduce {
-                break;
-            }
-            if !e.can_reduce(self.acked_inserts_cnt) {
+        while self.used > reduce {
+            let Some(e) = self
+                .dynamic
+                .pop_back_if(|e| e.can_reduce(self.acked_inserts_cnt))
+            else {
                 return false;
-            }
+            };
             self.used -= to_u64(e.size());
-            self.dynamic.pop_back();
         }
         true
     }
