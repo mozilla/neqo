@@ -823,8 +823,9 @@ impl Connection {
         self.conn_params.get_versions_mut().set_initial(version);
         self.tps.borrow_mut().set_version(version);
         self.tps.borrow_mut().set_remote_0rtt(Some(tp));
-        if !fields.new_token().is_empty() {
-            self.address_validation = AddressValidationInfo::NewToken(fields.new_token().to_vec());
+        let token = fields.new_token();
+        if (1..=packet::MAX_INITIAL_TOKEN_LEN).contains(&token.len()) {
+            self.address_validation = AddressValidationInfo::NewToken(token.to_vec());
         }
         self.paths
             .primary()
@@ -1376,6 +1377,9 @@ impl Connection {
                 .borrow_mut()
                 .pkt_dropped("Retry with SCID matching our Initial DCID");
             return Ok(());
+        }
+        if packet.token().len() > packet::MAX_INITIAL_TOKEN_LEN {
+            return Err(Error::InvalidRetry);
         }
         // At this point, we should only have the connection ID that we generated.
         // Update to the one that the server prefers.

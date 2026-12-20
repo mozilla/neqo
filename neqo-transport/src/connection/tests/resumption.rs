@@ -6,8 +6,8 @@
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
-use neqo_common::{Datagram, Decoder, Role, event::Provider as _};
-use nss::{AuthenticationStatus, Client};
+use neqo_common::{Datagram, Decoder, Encoder, Role, event::Provider as _, to_u64};
+use nss::{AuthenticationStatus, Client, ResumptionToken};
 use test_fixture::{
     DEFAULT_SERVER_NAME, assertions,
     header_protection::{decode_initial_header, rewrite_initial},
@@ -16,14 +16,17 @@ use test_fixture::{
 
 use super::{
     AT_LEAST_PTO, connect, connect_with_rtt, default_client, default_server, exchange_ticket,
-    get_tokens, maybe_authenticate, new_client, resumed_server, send_something, v1_only,
+    get_tokens, maybe_authenticate, new_client, resumed_server, send_something, send_with_extra,
+    v1_only,
 };
 use crate::{
     Connection, ConnectionParameters, DEFAULT_INITIAL_RTT, Error, MIN_INITIAL_PACKET_SIZE,
     ResumptionTokenFields, State, StreamType, Version,
     addr_valid::{AddressValidation, ValidateAddress},
+    connection::test_internal::FrameWriter,
     events::ConnectionEvent,
     frame::FrameType,
+    packet,
 };
 
 fn resume_with(params: ConnectionParameters) {
@@ -283,6 +286,41 @@ fn two_tickets_with_new_token() {
 
     can_resume(token1, true);
     can_resume(token2, true);
+}
+
+/// Writes a `NEW_TOKEN` frame with a token of the given length, or one that fills the packet.
+struct NewTokenWriter(Option<usize>);
+
+impl FrameWriter for NewTokenWriter {
+    fn write_frames(&mut self, builder: &mut packet::Builder<&mut Vec<u8>>) {
+        let len = self.0.unwrap_or_else(|| {
+            let rem = builder.remaining();
+            rem - Encoder::varint_len(FrameType::NewToken.into()) - Encoder::varint_len(to_u64(rem))
+        });
+        builder
+            .encode_varint(FrameType::NewToken)
+            .encode_vvec(&vec![0; len]);
+    }
+}
+
+fn resumption_token(writer: NewTokenWriter) -> ResumptionToken {
+    let mut client = default_client();
+    let mut server = default_server();
+    connect(&mut client, &mut server);
+
+    server.send_ticket(now(), &[]).unwrap();
+    client.process_input(server.process_output(now()).dgram().unwrap(), now());
+    client.process_input(send_with_extra(&mut server, writer, now()), now());
+    get_tokens(&mut client).pop().unwrap()
+}
+
+/// A `NEW_TOKEN` token longer than `MAX_INITIAL_TOKEN_LEN` is not used.
+#[test]
+fn new_token_too_long() {
+    let max = packet::MAX_INITIAL_TOKEN_LEN;
+    can_resume(resumption_token(NewTokenWriter(Some(max))), true);
+    can_resume(resumption_token(NewTokenWriter(Some(max + 1))), false);
+    can_resume(resumption_token(NewTokenWriter(None)), false);
 }
 
 /// By disabling address validation, the server won't send `NEW_TOKEN`, but
