@@ -370,6 +370,14 @@ where
         }
 
         // Slow start: grow up to ssthresh.
+        //
+        // When cwnd equals ssthresh we use congestion avoidance, not slow start. RFC 5681,
+        // Section 3.1 allows either at equality. RFC 9438, Section 4.10 says CUBIC MUST use
+        // slow start while cwnd is no more than ssthresh, but we set ssthresh to cwnd on every
+        // congestion event (see `on_congestion_event`), so following it literally would re-enter
+        // slow start after each one.
+        // <https://datatracker.ietf.org/doc/html/rfc5681#section-3.1>
+        // <https://datatracker.ietf.org/doc/html/rfc9438#section-4.10>
         if self
             .current
             .ssthresh
@@ -416,7 +424,8 @@ where
             }
         }
 
-        // Congestion avoidance, above the slow start threshold, for packets sent after recovery.
+        // Congestion avoidance, at or above the slow start threshold, for packets sent after
+        // recovery. See above for why cwnd == ssthresh is congestion avoidance.
         // <https://datatracker.ietf.org/doc/html/rfc9002#section-7.3.2>
         if new_acked > 0
             && self
