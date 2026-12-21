@@ -371,13 +371,10 @@ where
 
         // Slow start: grow up to ssthresh.
         //
-        // When cwnd equals ssthresh we use congestion avoidance, not slow start. RFC 5681,
-        // Section 3.1 allows either at equality. RFC 9438, Section 4.10 says CUBIC MUST use
-        // slow start while cwnd is no more than ssthresh, but we set ssthresh to cwnd on every
-        // congestion event (see `on_congestion_event`), so following it literally would re-enter
-        // slow start after each one.
-        // <https://datatracker.ietf.org/doc/html/rfc5681#section-3.1>
-        // <https://datatracker.ietf.org/doc/html/rfc9438#section-4.10>
+        // Use congestion avoidance when cwnd equals ssthresh, avoiding slow start.
+        // This contradicts the "no more than" in Section 4.10 of RFC 9438 deliberately.
+        // We set ssthresh to cwnd on every congestion event (see `on_congestion_event`),
+        // so we would re-enter slow start temporarily every time.
         if self
             .current
             .ssthresh
