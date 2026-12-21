@@ -3911,7 +3911,10 @@ impl Connection {
                 self.loss_recovery.on_connection_close(reason);
             }
             if let State::Closed(reason) = &self.state {
-                qlog::connection_closed(&mut self.qlog, reason, now);
+                // A locally detected version error always queues a CONNECTION_CLOSE first.
+                let received_vn = *reason == CloseReason::Transport(Error::VersionNegotiation)
+                    && matches!(self.state_signaling, StateSignaling::Idle);
+                qlog::connection_closed(&mut self.qlog, reason, received_vn, now);
             }
         } else if mem::discriminant(&state) != mem::discriminant(&self.state) {
             // Only tolerate a regression in state if the new state is closing
