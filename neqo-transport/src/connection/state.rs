@@ -21,6 +21,12 @@ use crate::{
 pub enum State {
     /// A newly created connection.
     Init,
+    /// A client sent its first handshake flight with
+    /// [`crate::ConnectionParameters::single_handshake_flight`] and has not
+    /// received any packet since. The connection closes with
+    /// [`crate::Error::SingleHandshakeFlightUnanswered`] when the first PTO fires.
+    /// Any received packet moves the connection to [`State::WaitInitial`].
+    SingleFlightSent,
     /// Waiting for the first Initial packet.
     WaitInitial,
     /// Waiting to confirm which version was selected.

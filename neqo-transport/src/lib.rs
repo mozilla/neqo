@@ -221,6 +221,11 @@ pub enum Error {
     PeerApplication(AppError),
     #[error("peer error: {0}")]
     Peer(TransportError),
+    /// The server did not respond to the client's first handshake flight before
+    /// the first PTO, and [`ConnectionParameters::single_handshake_flight`] is
+    /// enabled. The client closes the connection without sending anything.
+    #[error("single handshake flight unanswered")]
+    SingleHandshakeFlightUnanswered,
     #[error("stateless reset")]
     StatelessReset,
     /// Too many consecutive PTOs went unacknowledged, so the path is assumed to be
@@ -267,7 +272,9 @@ impl Error {
             Self::InvalidToken => TransportErrorCode::InvalidToken.code(),
             Self::KeysExhausted => ERROR_AEAD_LIMIT_REACHED,
             Self::Application => ERROR_APPLICATION_CLOSE,
-            Self::NoAvailablePath | Self::TooManyPtos => TransportErrorCode::NoViablePath.code(),
+            Self::NoAvailablePath | Self::TooManyPtos | Self::SingleHandshakeFlightUnanswered => {
+                TransportErrorCode::NoViablePath.code()
+            }
             Self::CryptoBufferExceeded => ERROR_CRYPTO_BUFFER_EXCEEDED,
             Self::CryptoAlert(a) => ERROR_CRYPTO_BASE + u64::from(*a),
             // As we have a special error code for ECH fallbacks, we lose the alert.
@@ -349,6 +356,7 @@ mod tests {
             (Error::VersionNegotiation, 17),
             (Error::Internal, 1),
             (Error::TooManyPtos, 16),
+            (Error::SingleHandshakeFlightUnanswered, 16),
         ] {
             assert_eq!(err.code(), code);
         }
