@@ -91,7 +91,10 @@ impl super::Handler for Handler<'_> {
                     }
                 }
                 ConnectionEvent::StateChange(
-                    State::WaitInitial | State::Handshaking | State::Connected,
+                    State::SingleFlightSent
+                    | State::WaitInitial
+                    | State::Handshaking
+                    | State::Connected,
                 ) => {
                     debug!("{event:?}");
                     self.download_urls(client);

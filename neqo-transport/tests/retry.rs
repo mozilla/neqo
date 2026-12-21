@@ -16,16 +16,48 @@ use std::{
 use common::{assert_dscp, connected_server, default_server, generate_ticket};
 use neqo_common::{Datagram, Encoder, Role, hex::HexWithLen};
 use neqo_transport::{
-    CloseReason, ConnectionParameters, Error, MIN_INITIAL_PACKET_SIZE, State, StreamType,
+    CloseReason, ConnectionParameters, Error, MIN_INITIAL_PACKET_SIZE, Output, State, StreamType,
     server::ValidateAddress,
 };
 use nss::{AuthenticationStatus, RecordProtectionOps as _, generate_ech_keys};
 use test_fixture::{
     CountingConnectionIdGenerator, assertions, damage_ech_config, datagram, default_client,
     header_protection::{self, decode_initial_header, initial_aead_and_hp},
-    now,
+    new_client, now,
 };
 use tracing::{debug, trace};
+
+/// With `single_handshake_flight`, a Retry counts as a response. The client keeps
+/// the connection open and retransmits as usual.
+#[test]
+fn retry_single_handshake_flight() {
+    let mut server = default_server();
+    server.set_validation(ValidateAddress::Always);
+    let mut client = new_client::<CountingConnectionIdGenerator>(
+        ConnectionParameters::default().single_handshake_flight(true),
+    );
+    let mut now = now();
+
+    let dgram = client.process_output(now).dgram().expect("Initial");
+    let dgram2 = client.process_output(now).dgram().expect("Initial");
+    assert_eq!(*client.state(), State::SingleFlightSent);
+    _ = server.process(Some(dgram), now).dgram().expect("Retry");
+    let dgram = server.process(Some(dgram2), now).dgram().expect("Retry");
+    assertions::assert_retry(&dgram);
+
+    // Drop the Initial with the token and let the PTO fire.
+    assert!(client.process(Some(dgram), now).dgram().is_some());
+    assert_eq!(*client.state(), State::WaitInitial);
+    assert!(client.process_output(now).dgram().is_some());
+    loop {
+        match client.process_output(now) {
+            Output::Callback(t) => now += t,
+            Output::Datagram(_) => break,
+            Output::None => panic!("client stopped: {:?}", client.state()),
+        }
+    }
+    assert_eq!(*client.state(), State::WaitInitial);
+}
 
 #[test]
 fn retry_basic() {
@@ -441,9 +473,8 @@ fn vn_after_retry() {
 fn mitm_retry() {
     // This test decrypts packets and hence does not work with MLKEM and packet number randomization
     // enabled.
-    let mut client = test_fixture::new_client::<CountingConnectionIdGenerator>(
-        ConnectionParameters::default().mlkem(false),
-    );
+    let mut client =
+        new_client::<CountingConnectionIdGenerator>(ConnectionParameters::default().mlkem(false));
     let mut retry_server = default_server();
     retry_server.set_validation(ValidateAddress::Always);
     let mut server = default_server();
@@ -534,9 +565,8 @@ fn mitm_retry() {
 /// Server should reject Initial with DCID < 8 bytes.
 #[test]
 fn retry_short_dcid() {
-    let mut client = test_fixture::new_client::<CountingConnectionIdGenerator>(
-        ConnectionParameters::default().mlkem(false),
-    );
+    let mut client =
+        new_client::<CountingConnectionIdGenerator>(ConnectionParameters::default().mlkem(false));
     let mut server = default_server();
     server.set_validation(ValidateAddress::Always);
 
