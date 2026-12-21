@@ -26,6 +26,23 @@ use crate::{
 };
 
 #[test]
+fn data_blocked_after_rejected_atomic_write() {
+    let mut client = default_client();
+    let mut server = new_server(ConnectionParameters::default().max_data(10));
+    connect_force_idle(&mut client, &mut server);
+    let stream_id = client.stream_create(StreamType::UniDi).unwrap();
+    let before = client.stats().frame_tx.data_blocked;
+
+    // Nothing could be buffered, but the failed write still needs DATA_BLOCKED.
+    assert!(!client.stream_send_atomic(stream_id, &[0; 11]).unwrap());
+    let out = client.process_output(now()).dgram().unwrap();
+    assert_eq!(client.stats().frame_tx.data_blocked, before + 1);
+    let before = server.stats().frame_rx.data_blocked;
+    server.process_input(out, now());
+    assert_eq!(server.stats().frame_rx.data_blocked, before + 1);
+}
+
+#[test]
 fn stream_create() {
     let mut client = default_client();
 
