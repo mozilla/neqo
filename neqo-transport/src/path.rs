@@ -636,7 +636,14 @@ impl Path {
         qlog: Qlog,
         now: Instant,
     ) -> Self {
-        let mut sender = PacketSender::new(conn_params, Pmtud::new(remote.ip()), now);
+        let mut sender = PacketSender::new(
+            conn_params,
+            conn_params.get_initial_mtu().map_or_else(
+                || Pmtud::new(remote.ip()),
+                |mtu| Pmtud::with_initial_mtu(remote.ip(), mtu),
+            ),
+            now,
+        );
         sender.set_qlog(qlog.clone());
         Self {
             local,
