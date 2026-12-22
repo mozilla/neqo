@@ -370,6 +370,11 @@ where
         }
 
         // Slow start: grow up to ssthresh.
+        //
+        // Use congestion avoidance when cwnd equals ssthresh, avoiding slow start.
+        // This contradicts the "no more than" in Section 4.10 of RFC 9438 deliberately.
+        // We set ssthresh to cwnd on every congestion event (see `on_congestion_event`),
+        // so we would re-enter slow start temporarily every time.
         if self
             .current
             .ssthresh
@@ -416,7 +421,8 @@ where
             }
         }
 
-        // Congestion avoidance, above the slow start threshold, for packets sent after recovery.
+        // Congestion avoidance, at or above the slow start threshold, for packets sent after
+        // recovery. See above for why cwnd == ssthresh is congestion avoidance.
         // <https://datatracker.ietf.org/doc/html/rfc9002#section-7.3.2>
         if new_acked > 0
             && self
