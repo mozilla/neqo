@@ -6,7 +6,7 @@
 
 use std::{
     fmt::{self, Debug, Formatter, Write},
-    io::{self, Cursor},
+    io,
 };
 
 use crate::{Length, expect_usize, hex::HexWithLen, to_u64};
@@ -630,22 +630,6 @@ impl<B: io::Write> Write for Encoder<B> {
     }
 }
 
-#[expect(clippy::unnecessary_safety_doc, reason = "relevant for created object")]
-impl<'a> Encoder<Cursor<&'a mut [u8]>> {
-    /// # Safety
-    ///
-    /// Any mutable method on [`Encoder<Cursor<&mut [u8]>>`] assumes the
-    /// underlying buffer has enough capacity for the called operation. This
-    /// invariant needs to be upheld by the caller.
-    #[must_use]
-    pub const fn new_borrowed_slice(buf: &'a mut [u8]) -> Self {
-        Encoder {
-            buf: Cursor::new(buf),
-            start: 0,
-        }
-    }
-}
-
 impl<'a> Encoder<&'a mut Vec<u8>> {
     #[must_use]
     pub fn new_borrowed_vec(buf: &'a mut Vec<u8>) -> Self {
@@ -744,52 +728,10 @@ impl Buffer for &mut Vec<u8> {
     }
 }
 
-impl Buffer for Cursor<&mut [u8]> {
-    fn position(&self) -> usize {
-        expect_usize(self.position())
-    }
-
-    fn as_slice(&self) -> &[u8] {
-        &self.get_ref()[..Buffer::position(self)]
-    }
-
-    fn as_mut(&mut self) -> &mut [u8] {
-        let len = Buffer::position(self);
-        &mut self.get_mut()[..len]
-    }
-
-    fn truncate(&mut self, len: usize) {
-        let old_position = Buffer::position(self);
-        if len < old_position {
-            self.set_position(to_u64(len));
-            self.get_mut()[len..old_position].fill(0);
-        }
-    }
-
-    fn pad_to(&mut self, n: usize, v: u8) {
-        let start = expect_usize(self.position());
-
-        self.get_mut()[start..n].fill(v);
-        self.set_position(to_u64(n));
-    }
-
-    fn write_at(&mut self, pos: usize, data: u8) {
-        self.get_mut()[pos] = data;
-    }
-
-    fn rotate_right(&mut self, start: usize, count: usize) {
-        let len = Buffer::position(self);
-        self.get_mut()[start..len].rotate_right(count);
-    }
-}
-
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use std::{
-        fmt::Write as _,
-        io::{Cursor, Write as _},
-    };
+    use std::fmt::Write as _;
 
     use super::{Buffer, Decoder, Encoder, MAX_VARINT, Reservation};
 
@@ -1292,9 +1234,6 @@ mod tests {
 
         let mut buf = Vec::<u8>::new();
         check_write_zeroes(&mut buf);
-
-        let mut buf = [0; 16];
-        check_write_zeroes(Cursor::new(&mut buf[..]));
     }
 
     #[test]
@@ -1311,9 +1250,6 @@ mod tests {
 
         let mut buf = Vec::<u8>::new();
         check_truncate(&mut buf);
-
-        let mut buf = [0; 16];
-        check_truncate(Cursor::new(&mut buf[..]));
     }
 
     #[test]
@@ -1335,9 +1271,6 @@ mod tests {
 
         let mut buf = Vec::<u8>::new();
         check_rotate_right(&mut buf);
-
-        let mut buf = [0; 16];
-        check_rotate_right(Cursor::new(&mut buf[..]));
     }
 
     #[test]
@@ -1352,9 +1285,6 @@ mod tests {
 
         let mut buf = Vec::<u8>::new();
         check_as_mut(Encoder::new_borrowed_vec(&mut buf));
-
-        let mut buf = [0; 16];
-        check_as_mut(Encoder::new_borrowed_slice(&mut buf[..]));
     }
 
     /// When reusing one [`Buffer`] across [`Encoder`]s, [`Buffer::position`]
@@ -1372,18 +1302,6 @@ mod tests {
 
         assert_eq!(non_empty_vec.len(), 5);
         assert_eq!(non_empty_vec.len(), Buffer::position(&non_empty_vec));
-    }
-
-    /// [`Buffer::position`] returns the number of bytes written to and not the
-    /// length of the underyling buffer.
-    ///
-    /// When using [`Vec<u8>`] length and position are equal. When using
-    /// [`Cursor<&mut [u8]>`] they are not.
-    #[test]
-    fn buffer_position() {
-        let mut a = [0; 16];
-        let buf = Cursor::new(&mut a[..]);
-        assert_eq!(Buffer::position(&buf), 0);
     }
 
     #[test]
@@ -1564,27 +1482,5 @@ mod tests {
         let mut enc = Encoder::default();
         write!(enc, "hi").unwrap();
         assert_eq!(enc.as_ref(), b"hi");
-    }
-
-    // Cursor<&mut [u8]> truncate at exactly the current position (no-op branch).
-    #[test]
-    fn cursor_truncate_no_op() {
-        let mut buf = [0u8; 8];
-        let mut cur = Cursor::new(&mut buf[..]);
-        cur.write_all(&[1, 2, 3]).unwrap();
-        assert_eq!(Buffer::position(&cur), 3);
-        cur.truncate(3); // At current position — should be a no-op.
-        assert_eq!(Buffer::position(&cur), 3);
-        assert_eq!(cur.as_slice(), &[1, 2, 3]);
-    }
-
-    // Cursor<&mut [u8]> write_at should modify the byte at the given index.
-    #[test]
-    fn cursor_write_at() {
-        let mut buf = [0u8; 8];
-        let mut cur = Cursor::new(&mut buf[..]);
-        cur.write_all(&[1, 2, 3]).unwrap();
-        cur.write_at(1, 0xab);
-        assert_eq!(cur.as_slice(), &[1, 0xab, 3]);
     }
 }
