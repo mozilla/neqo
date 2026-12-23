@@ -278,7 +278,7 @@ impl<'a> HeaderDecoder<'a> {
         Ok(())
     }
 
-    fn calc_req_insert_cnt(encoded: u64, max_entries: u64, total_num_of_inserts: u64) -> Res<u64> {
+    const fn calc_req_insert_cnt(encoded: u64, max_entries: u64, total_num_of_inserts: u64) -> Res<u64> {
         if encoded == 0 {
             Ok(0)
         } else if max_entries == 0 {
