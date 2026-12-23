@@ -26,7 +26,7 @@ use nss::{
     random,
 };
 use strum::FromRepr;
-use tracing::{debug, info, trace};
+use tracing::{debug, info, trace, warn};
 
 use crate::{
     Error, Res,
@@ -901,7 +901,9 @@ impl ExtensionHandler for TransportParametersHandler {
 
         debug!("Writing transport parameters, msg={msg:?}");
 
-        let mut enc = Encoder::new_borrowed_slice(d);
+        // The space NSS provides can be limited (1024 bytes for an inner `ClientHello`),
+        // so write to a buffer that can grow, then check that the result fits.
+        let mut enc = Encoder::default();
         let f = if ch_outer {
             debug_assert_eq!(msg, TLS_HS_CLIENT_HELLO);
             Self::filter_ch_outer
@@ -909,6 +911,16 @@ impl ExtensionHandler for TransportParametersHandler {
             TransportParameters::retain_all
         };
         self.local.encode_filtered(f, &mut enc);
+        if let Some(d) = d.get_mut(..enc.len()) {
+            d.copy_from_slice(enc.as_ref());
+        } else {
+            // Write nothing. NSS fails the handshake when the reported length is too large.
+            warn!(
+                "Transport parameters are too large: {} > {}",
+                enc.len(),
+                d.len()
+            );
+        }
         ExtensionWriterResult::Write(enc.len())
     }
 
@@ -1005,6 +1017,10 @@ mod tests {
         Role::{Client, Server},
         to_u64,
     };
+    use nss::{
+        constants::TLS_HS_CLIENT_HELLO,
+        ext::{ExtensionHandler as _, ExtensionWriterResult},
+    };
     use test_fixture::fixture_init;
     use tracing::debug;
 
@@ -1012,7 +1028,11 @@ mod tests {
     use crate::{
         ConnectionId, Error, MAX_STREAMS_LIMIT, Version,
         stateless_reset::Token as Srt,
-        tparams::{TransportParameter, TransportParameterId, TransportParameters},
+        tparams::{
+            TransportParameter, TransportParameterId, TransportParameters,
+            TransportParametersHandler,
+        },
+        version,
     };
 
     #[test]
@@ -1658,5 +1678,26 @@ mod tests {
             let res = TransportParameter::decode(Server, &mut enc.as_decoder());
             assert_eq!(res, Err(Error::TransportParameter));
         }
+    }
+
+    /// When there isn't enough space, nothing is written, but the full length is reported.
+    #[test]
+    fn write_too_large() {
+        fixture_init();
+        let versions = version::Config::new(Version::Version1, vec![Version::Version1]);
+        let mut handler = TransportParametersHandler::new(Client, versions);
+        let mut enc = Encoder::default();
+        handler.local().encode(&mut enc);
+        let len = enc.len();
+
+        let mut buf = vec![0xff; len];
+        let res = handler.write(TLS_HS_CLIENT_HELLO, false, &mut buf);
+        assert!(matches!(res, ExtensionWriterResult::Write(l) if l == len));
+        assert_eq!(buf, enc.as_ref());
+
+        let mut buf = vec![0xff; len - 1];
+        let res = handler.write(TLS_HS_CLIENT_HELLO, false, &mut buf);
+        assert!(matches!(res, ExtensionWriterResult::Write(l) if l == len));
+        assert_eq!(buf, vec![0xff; len - 1]);
     }
 }
