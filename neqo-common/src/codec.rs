@@ -408,7 +408,7 @@ impl<B: Buffer> Encoder<B> {
     )]
     pub fn encode_vec_with<F: FnOnce(&mut Self)>(&mut self, n: usize, f: F) -> &mut Self {
         let start = self.buf.position();
-        self.pad_to(n, 0);
+        self.pad_to(self.len() + n, 0);
         f(self);
         let len = self.buf.position() - start - n;
         assert!(len < (1 << (n * 8)));
@@ -1175,6 +1175,30 @@ mod tests {
             enc_inner.encode(Encoder::from_hex("02").as_ref());
         });
         assert_eq!(enc, Encoder::from_hex("000102"));
+    }
+
+    /// The length prefix needs to be added after any existing content.
+    #[test]
+    fn encode_vec_with_non_empty() {
+        fn check<B: Buffer>(mut enc: Encoder<B>) {
+            enc.encode([0xaa, 0xbb, 0xcc]);
+            enc.encode_vec_with(2, |enc_inner| {
+                enc_inner.encode([1, 2, 3]);
+            });
+            assert_eq!(
+                enc.as_ref(),
+                &[0xaa, 0xbb, 0xcc, 0x00, 0x03, 0x01, 0x02, 0x03]
+            );
+        }
+
+        check(Encoder::default());
+
+        // Here, the encoder starts part way into the buffer.
+        let mut buf = vec![0xff; 4];
+        check(Encoder::new_borrowed_vec(&mut buf));
+
+        let mut buf = [0; 8];
+        check(Encoder::new_borrowed_slice(&mut buf[..]));
     }
 
     #[test]
