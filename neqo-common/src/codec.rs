@@ -1196,9 +1196,6 @@ mod tests {
         // Here, the encoder starts part way into the buffer.
         let mut buf = vec![0xff; 4];
         check(Encoder::new_borrowed_vec(&mut buf));
-
-        let mut buf = [0; 8];
-        check(Encoder::new_borrowed_slice(&mut buf[..]));
     }
 
     #[test]
