@@ -988,6 +988,10 @@ fn extra_initial_invalid_cid() {
     let dgram_copy = Datagram::new(s_hs.destination(), s_hs.source(), s_hs.tos(), copy);
     let nothing = client.process(Some(dgram_copy), now).dgram();
     assert!(nothing.is_none());
+    // Nor does it save the datagram.
+    let client_stats = client.stats();
+    assert_eq!(client_stats.saved_datagrams, 0);
+    assert_eq!(client_stats.dropped_rx, 1);
 }
 
 #[test]

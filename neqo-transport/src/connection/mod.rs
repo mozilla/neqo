@@ -1676,8 +1676,13 @@ impl Connection {
                     .pkt_dropped("Received while in Init state");
                 PreprocessResult::Next
             }
-            State::WaitInitial => PreprocessResult::Continue,
-            State::WaitVersion | State::Handshaking | State::Connected | State::Confirmed => {
+            // A server only adds the original destination connection ID in `start_handshake`.
+            State::WaitInitial if self.role == Role::Server => PreprocessResult::Continue,
+            State::WaitInitial
+            | State::WaitVersion
+            | State::Handshaking
+            | State::Connected
+            | State::Confirmed => {
                 if self.cid_manager.is_valid(packet.dcid()) {
                     if self.role == Role::Server && packet.packet_type() == packet::Type::Handshake
                     {
