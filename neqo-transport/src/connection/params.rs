@@ -153,8 +153,7 @@ pub struct ConnectionParameters {
     idle_timeout: Duration,
     /// Maximum number of consecutive PTOs (probe timeouts) without an
     /// acknowledgement before the connection is declared broken and closed
-    /// locally. `None` (the default) disables the check, leaving the idle timeout
-    /// as the only backstop.
+    /// locally. Defaults to [`Self::DEFAULT_MAX_PTO`]. `None` disables the check.
     max_pto: Option<NonZeroUsize>,
     preferred_address: PreferredAddressConfig,
     datagram_size: u64,
@@ -203,7 +202,7 @@ impl Default for ConnectionParameters {
             max_streams: EnumMap::from_array([LOCAL_STREAM_LIMIT_BIDI, LOCAL_STREAM_LIMIT_UNI]),
             ack_ratio: Self::DEFAULT_ACK_RATIO,
             idle_timeout: Self::DEFAULT_IDLE_TIMEOUT,
-            max_pto: None,
+            max_pto: Some(Self::DEFAULT_MAX_PTO),
             preferred_address: PreferredAddressConfig::Default,
             datagram_size: MAX_DATAGRAM_FRAME_SIZE,
             initial_rtt: DEFAULT_INITIAL_RTT,
@@ -234,6 +233,8 @@ impl ConnectionParameters {
     pub const DEFAULT_ACK_RATIO: u8 = 4 * Self::ACK_RATIO_SCALE;
     /// The local value for the idle timeout period.
     pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+    /// Consecutive unacknowledged PTOs after which the path is declared a black hole.
+    pub const DEFAULT_MAX_PTO: NonZeroUsize = NonZeroUsize::new(7).expect("7 != 0");
 
     #[must_use]
     pub const fn get_versions(&self) -> &version::Config {

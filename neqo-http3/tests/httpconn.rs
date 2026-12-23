@@ -567,10 +567,49 @@ fn zerortt() {
 }
 
 #[test]
-/// When a client has an outstanding fetch, it will send keepalives.
-/// Test that it will successfully run until the connection times out.
+/// A client with an outstanding fetch keeps the connection alive with
+/// keepalives. The path stays healthy, so black-hole detection must not fire.
+fn fetch_noresponse_healthy_path_stays_open() {
+    // Connect and send a GET the server receives but never answers.
+    let (mut hconn_c, mut hconn_s, _req) = common::connect_and_send_request(true);
+
+    let keepalive = ConnectionParameters::DEFAULT_IDLE_TIMEOUT / 2;
+    let mut now = now();
+    // Connection should stay alive well past idle timeout.
+    let end = now + ConnectionParameters::DEFAULT_IDLE_TIMEOUT * 4;
+    while now < end {
+        now += keepalive;
+        let ping = hconn_c
+            .process_output(now)
+            .dgram()
+            .expect("client sends a keepalive ping");
+        let ack = hconn_s
+            .process(Some(ping), now)
+            .dgram()
+            .expect("server acks the keepalive");
+        hconn_c.process_input(ack, now);
+        assert_eq!(hconn_c.state(), Http3State::Connected);
+        assert_eq!(
+            hconn_c
+                .transport_stats()
+                .pto_stops
+                .iter()
+                .flat_map(|reason| reason.values())
+                .sum::<usize>(),
+            0,
+            "path is healthy, so no PTO should ever fire"
+        );
+    }
+}
+
+#[test]
+/// Test idle timeout for an unresponsive server when black-hole detection
+/// is disabled.
 fn fetch_noresponse_will_idletimeout() {
-    let mut hconn_c = default_http3_client();
+    let mut hconn_c = http3_client_with_params(
+        Http3Parameters::default()
+            .connection_parameters(ConnectionParameters::default().max_pto(None)),
+    );
     let mut hconn_s = default_http3_server();
 
     let (dgram, mut now) =
@@ -607,6 +646,31 @@ fn fetch_noresponse_will_idletimeout() {
             now += t;
         }
     }
+}
+
+#[test]
+/// Test black-hole detection for an unresponsive server.
+fn fetch_noresponse_blackhole_closes() {
+    let (mut hconn_c, _hconn_s, _req) = common::connect_and_send_request(true);
+
+    // Drop everything the client sends.
+    let start = now();
+    let mut now = start;
+    while !matches!(
+        hconn_c.state(),
+        Http3State::Closing(_) | Http3State::Closed(_)
+    ) {
+        match hconn_c.process_output(now) {
+            Output::Callback(t) => now += t,
+            Output::Datagram(_) | Output::None => {}
+        }
+    }
+    assert!(matches!(
+        hconn_c.state(),
+        Http3State::Closing(CloseReason::Transport(Error::TooManyPtos))
+            | Http3State::Closed(CloseReason::Transport(Error::TooManyPtos))
+    ));
+    assert!(now - start < ConnectionParameters::DEFAULT_IDLE_TIMEOUT);
 }
 
 // Server needs to gracefully handle out-of-order STOP_SENDING and STREAM frame arrivals.
