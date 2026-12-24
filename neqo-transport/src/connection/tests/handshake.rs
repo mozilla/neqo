@@ -1222,6 +1222,28 @@ fn transport_parameters_too_large() {
     ));
 }
 
+/// As with [`transport_parameters_too_large`], but for the inner `ClientHello`.
+#[test]
+#[ignore = "Until the fix for NSS Bug 2109175 is available"]
+fn ech_transport_parameters_too_large() {
+    fixture_init();
+    let mut server = default_server();
+    let (sk, pk) = generate_ech_keys().unwrap();
+    server
+        .server_enable_ech(ECH_CONFIG_ID, ECH_PUBLIC_NAME, &sk, &pk)
+        .unwrap();
+    // More than the 1024 bytes NSS provides for ECH, but less than the 2^16-1 an extension can hold.
+    let mut client = new_client(
+        ConnectionParameters::default().versions(Version::Version1, vec![Version::Version1; 500]),
+    );
+    client.client_enable_ech(server.ech_config()).unwrap();
+    assert!(client.process_output(now()).dgram().is_none());
+    assert!(matches!(
+        client.state().error(),
+        Some(CloseReason::Transport(Error::Crypto(_)))
+    ));
+}
+
 #[test]
 fn ech_retry() {
     fixture_init();
