@@ -1232,7 +1232,7 @@ fn ech_transport_parameters_too_large() {
     server
         .server_enable_ech(ECH_CONFIG_ID, ECH_PUBLIC_NAME, &sk, &pk)
         .unwrap();
-    // More than the 1024 bytes NSS provides for ECH, but less than the 2^16-1 an extension can hold.
+    // More than the 1024 bytes NSS provides for ECH, but small enough to fit an extension.
     let mut client = new_client(
         ConnectionParameters::default().versions(Version::Version1, vec![Version::Version1; 500]),
     );
