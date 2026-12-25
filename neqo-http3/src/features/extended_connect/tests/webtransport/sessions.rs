@@ -6,15 +6,14 @@
 
 use neqo_common::{Bytes, Encoder, event::Provider as _, header::HeadersExt as _};
 use neqo_transport::{
-    StreamId, StreamType,
+    ConnectionParameters, StreamDataLimit, StreamId, StreamType,
     streams::{SendGroupId, SendOrder},
 };
 use test_fixture::now;
 
 use crate::{
-    ConnectUdpEvent, Error, Header, Http3ClientEvent, Http3OrWebTransportStream, Http3Server,
-    Http3ServerEvent, Http3State, Http3StreamInfo, Http3StreamType, Priority, SessionAcceptAction,
-    WebTransportEvent,
+    ConnectUdpEvent, Error, Header, Http3ClientEvent, Http3ServerEvent, Http3State,
+    Http3StreamInfo, Http3StreamType, Priority, SessionAcceptAction, WebTransportEvent,
     connect_udp::ClientSession as _,
     features::extended_connect::{
         CloseReason,
@@ -580,69 +579,43 @@ fn wt_close_session_frame_broken_client() {
     assert_eq!(wt_session.state(), Http3State::Connected);
 }
 
-fn receive_request(server: &Http3Server) -> Option<Http3OrWebTransportStream> {
-    while let Some(event) = server.next_event() {
-        if let Http3ServerEvent::Headers { stream, .. } = event {
-            return Some(stream);
-        }
-    }
-    None
-}
-
+/// A close capsule that exceeds the flow control window reaches the client in parts.
+/// The session stays open on the client until the last part arrives.
 #[test]
-#[ignore = "Is panicking at wt.create_wt_stream_client; see issue #1386"]
 fn wt_close_session_cannot_be_sent_at_once() {
-    const BUF: &[u8] = &[0; 443];
     const ERROR_NUM: u32 = 23;
-    const ERROR_MESSAGE: &str = "Something went wrong";
+    // Longer than the client's 256 byte window, so the capsule is always split.
+    let error_message = "a".repeat(1000);
 
-    let client = default_http3_client(wt_default_parameters());
+    let client = default_http3_client(wt_default_parameters().connection_parameters(
+        ConnectionParameters::default().max_stream_data(StreamDataLimit::BiDiLocal, 256),
+    ));
     let server = default_http3_server(wt_default_parameters());
     let mut wt = WtTest::new_with(client, server);
 
     let wt_session = wt.create_wt_session();
 
-    // Fill the flow control window using an unrelated http stream.
-    let req_id = wt
-        .client
-        .fetch(
-            now(),
-            "GET",
-            &("https", "something.com", "/"),
-            &[],
-            Priority::default(),
-        )
-        .unwrap();
-    assert_eq!(req_id, 4);
-    wt.exchange_packets();
-    let req = receive_request(&wt.server).unwrap();
-    req.send_headers(&[
-        Header::new(":status", "200"),
-        Header::new("content-length", BUF.len().to_string()),
-    ])
-    .unwrap();
-    req.send_data(BUF, now()).unwrap();
-
     // Now close the session.
-    WtTest::session_close_frame_server(&wt_session, ERROR_NUM, ERROR_MESSAGE);
+    WtTest::session_close_frame_server(&wt_session, ERROR_NUM, &error_message);
     // server cannot create new streams.
     assert_eq!(
         wt_session.create_stream(StreamType::UniDi),
         Err(Error::InvalidStreamId)
     );
 
-    let out = wt.server.process_output(now());
-    let out = wt.client.process(out.dgram(), now());
+    // Deliver only the first part, once pacing lets the server send again.
+    let later = now() + wt.server.process_output(now()).callback();
+    let out = wt.server.process_output(later);
+    wt.client.process_input(out.dgram().unwrap(), later);
 
     // Client has not received the full CloseSession frame and it can create more streams.
+    assert!(!wt.client.events().any(|e| matches!(
+        e,
+        Http3ClientEvent::WebTransport(WebTransportEvent::SessionClosed { .. })
+    )));
     let unidi_client = wt.create_wt_stream_client(wt_session.stream_id(), StreamType::UniDi);
 
-    let out = wt.server.process(out.dgram(), now());
-    let out = wt.client.process(out.dgram(), now());
-    let out = wt.server.process(out.dgram(), now());
-    let out = wt.client.process(out.dgram(), now());
-    let out = wt.server.process(out.dgram(), now());
-    let _out = wt.client.process(out.dgram(), now());
+    wt.exchange_packets();
 
     wt.check_events_after_closing_session_client(
         &[],
@@ -654,7 +627,7 @@ fn wt_close_session_cannot_be_sent_at_once() {
             wt_session.stream_id(),
             CloseReason::Clean {
                 error: ERROR_NUM,
-                message: ERROR_MESSAGE.to_string(),
+                message: error_message,
             },
         )),
     );
