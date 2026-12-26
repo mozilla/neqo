@@ -70,7 +70,7 @@ pub struct Encoder {
 
 impl Encoder {
     #[must_use]
-    pub fn new(qpack_settings: &Settings, use_huffman: bool) -> Self {
+    pub fn new(qpack_settings: &Settings) -> Self {
         Self {
             table: HeaderTable::new(true),
             max_table_size: qpack_settings.max_table_size_encoder,
@@ -81,7 +81,7 @@ impl Encoder {
             max_tracked_streams: qpack_settings.max_tracked_streams,
             unacked_header_blocks: HashMap::default(),
             blocked_stream_cnt: 0,
-            use_huffman,
+            use_huffman: qpack_settings.use_huffman,
             next_capacity: None,
             stats: Stats::default(),
             recv_stream_id: None,
@@ -646,7 +646,7 @@ mod tests {
         }
     }
 
-    fn connect_generic(huffman: bool, max_data: Option<u64>, max_table_size: u64) -> TestEncoder {
+    fn connect_generic(qpack_settings: &Settings, max_data: Option<u64>) -> TestEncoder {
         let mut conn = default_client();
         let mut peer_conn = max_data.map_or_else(default_server, |max| {
             new_server::<CountingConnectionIdGenerator, &str>(
@@ -664,15 +664,7 @@ mod tests {
         let send_stream_id = conn.stream_create(StreamType::UniDi).unwrap();
 
         // create an encoder
-        let mut encoder = Encoder::new(
-            &Settings {
-                max_table_size_encoder: max_table_size,
-                max_table_size_decoder: 0,
-                max_blocked_streams: 0,
-                max_tracked_streams: 4096,
-            },
-            huffman,
-        );
+        let mut encoder = Encoder::new(qpack_settings);
         encoder.add_send_stream(send_stream_id).unwrap();
         encoder.add_recv_stream(recv_stream_id).unwrap();
 
@@ -686,11 +678,29 @@ mod tests {
     }
 
     fn connect(huffman: bool) -> TestEncoder {
-        connect_generic(huffman, None, 1500)
+        connect_generic(
+            &Settings {
+                max_table_size_encoder: 1500,
+                max_table_size_decoder: 0,
+                max_blocked_streams: 0,
+                max_tracked_streams: 4096,
+                use_huffman: huffman,
+            },
+            None,
+        )
     }
 
     fn connect_flow_control(max_data: u64) -> TestEncoder {
-        connect_generic(true, Some(max_data), 1500)
+        connect_generic(
+            &Settings {
+                max_table_size_encoder: 1500,
+                max_table_size_decoder: 0,
+                max_blocked_streams: 0,
+                max_tracked_streams: 4096,
+                use_huffman: true,
+            },
+            Some(max_data),
+        )
     }
 
     fn recv_instruction(encoder: &mut TestEncoder, decoder_instruction: &[u8], now: Instant) {
@@ -1755,7 +1765,16 @@ mod tests {
         // reduction that leaves the peer's advertised maximum unchanged.
         for (local_limit, reduce_capacity) in [(60, false), (128, false), (256, false), (128, true)]
         {
-            let mut encoder = connect_generic(false, None, local_limit);
+            let mut encoder = connect_generic(
+                &Settings {
+                    max_table_size_encoder: local_limit,
+                    max_table_size_decoder: 0,
+                    max_blocked_streams: 0,
+                    max_tracked_streams: 4096,
+                    use_huffman: false,
+                },
+                None,
+            );
             encoder.encoder.set_max_capacity(128).unwrap();
             encoder.encoder.set_max_blocked_streams(1).unwrap();
             encoder
@@ -1830,7 +1849,16 @@ mod tests {
 
     #[test]
     fn same_table_capacity_updates_required_insert_count_range() {
-        let mut encoder = connect_generic(false, None, 60);
+        let mut encoder = connect_generic(
+            &Settings {
+                max_table_size_encoder: 60,
+                max_table_size_decoder: 0,
+                max_blocked_streams: 0,
+                max_tracked_streams: 4096,
+                use_huffman: false,
+            },
+            None,
+        );
         encoder.encoder.set_max_capacity(128).unwrap();
         encoder.encoder.set_max_blocked_streams(1).unwrap();
         encoder.send_instructions(CAP_INSTRUCTION_60);
@@ -2032,7 +2060,7 @@ mod tests {
 
     #[test]
     fn duplicate_recv_stream() {
-        let mut encoder = Encoder::new(&Settings::default(), true);
+        let mut encoder = Encoder::new(&Settings::default());
         encoder.add_recv_stream(StreamId::new(3)).unwrap();
         assert_eq!(
             encoder.add_recv_stream(StreamId::new(7)),

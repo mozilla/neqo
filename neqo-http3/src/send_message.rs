@@ -358,7 +358,6 @@ mod tests {
 
         let encoder = Rc::new(RefCell::new(qpack::Encoder::new(
             &qpack::Settings::default(),
-            true,
         )));
         let mut msg = SendMessage::new(
             MessageType::Request,
