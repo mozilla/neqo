@@ -54,7 +54,7 @@ runs:
   using: composite
   steps:
     - id: rust
-      uses: mozilla/actions/rust@80429d96b44ae13c8cfe2a2dbec978ffc31c3720 # v3.3.0
+      uses: mozilla/actions/rust@acacedbae131053c37bcc92d40b83ba35f30e90b # main, unreleased
       with:
         version: ${{ inputs.version }}
         components: ${{ inputs.components }}
