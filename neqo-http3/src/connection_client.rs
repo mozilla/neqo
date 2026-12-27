@@ -480,13 +480,13 @@ impl Http3Client {
             let state = self.conn.state().clone();
             let res = self
                 .base_handler
-                .handle_state_change(&mut self.conn, &state);
+                .handle_state_change(&mut self.conn, &state, now);
             debug_assert_eq!(Ok(true), res);
             return Err(Error::Fatal);
         }
         if self.conn.zero_rtt_state() == ZeroRttState::Sending {
             self.base_handler
-                .set_0rtt_settings(&mut self.conn, settings)?;
+                .set_0rtt_settings(&mut self.conn, settings, now)?;
             self.events
                 .connection_state_change(self.base_handler.state().clone());
         }
@@ -908,7 +908,7 @@ impl Http3Client {
                 ConnectionEvent::StateChange(state) => {
                     if self
                         .base_handler
-                        .handle_state_change(&mut self.conn, &state)?
+                        .handle_state_change(&mut self.conn, &state, now)?
                     {
                         self.events
                             .connection_state_change(self.base_handler.state().clone());
@@ -3973,12 +3973,18 @@ mod tests {
         (client, server)
     }
 
-    fn start_with_0rtt_token(mut first: Http3Client) -> (Http3Client, TestServer, ResumptionToken) {
+    fn start_with_0rtt_token(first: Http3Client) -> (Http3Client, TestServer, ResumptionToken) {
+        start_with_0rtt_token_for(first, default_http3_client())
+    }
+
+    /// Like `start_with_0rtt_token`, but resumes using the given (not yet resumed) `client`.
+    fn start_with_0rtt_token_for(
+        mut first: Http3Client,
+        mut client: Http3Client,
+    ) -> (Http3Client, TestServer, ResumptionToken) {
         let mut first_server = TestServer::new();
         connect_with(&mut first, &mut first_server);
         let token = exchange_token(&mut first, &mut first_server.conn);
-
-        let mut client = default_http3_client();
 
         let server = TestServer::new();
 
@@ -4067,6 +4073,77 @@ mod tests {
 
         assert!(client.tls_info().unwrap().resumed());
         assert!(server.conn.tls_info().unwrap().resumed());
+    }
+
+    #[test]
+    fn zero_rtt_logs_parameters_set() {
+        let (log, contents) = test_fixture::new_neqo_qlog();
+        let mut client = default_http3_client();
+        client.set_qlog(log);
+        let (mut client, mut server, _) = start_with_0rtt_token_for(default_http3_client(), client);
+
+        // Drive the handshake to completion.
+        let out = client.process_output(now());
+        let out2 = client.process_output(now());
+        server.conn.process_input(out.dgram().unwrap(), now());
+        let out = server.conn.process(out2.dgram(), now());
+        let out = client.process(out.dgram(), now());
+        let out = server.conn.process(out.dgram(), now());
+        let out = client.process(out.dgram(), now());
+        assert_eq!(client.state(), Http3State::Connected);
+        drop(server.conn.process(out.dgram(), now()));
+
+        // The server now sends its real SETTINGS frame.
+        server.create_control_stream();
+        let out = server.conn.process_output(now());
+        client.process(out.dgram(), now());
+
+        drop(client);
+        let output = contents.to_string();
+        let parameters_set_events: Vec<&str> = output
+            .lines()
+            .filter(|l| l.contains("http3:parameters_set"))
+            .collect();
+
+        // 1. Our own settings, sent on the control stream.
+        // 2. The server's real settings, once they arrive.
+        assert_eq!(
+            parameters_set_events.len(),
+            2,
+            "unexpected events: {parameters_set_events:?}"
+        );
+
+        assert!(parameters_set_events[0].contains(r#""initiator":"local""#));
+        assert!(!parameters_set_events[0].contains("waits_for_settings"));
+
+        assert!(parameters_set_events[1].contains(r#""initiator":"remote""#));
+        assert!(!parameters_set_events[1].contains("waits_for_settings"));
+        assert!(parameters_set_events[1].contains(r#""max_field_section_size":10000"#));
+        assert!(parameters_set_events[1].contains(r#""max_table_capacity":100"#));
+        assert!(parameters_set_events[1].contains(r#""blocked_streams_count":100"#));
+    }
+
+    #[test]
+    fn handshake_logs_parameters_set() {
+        let (log, contents) = test_fixture::new_neqo_qlog();
+        let mut client = default_http3_client();
+        client.set_qlog(log);
+        let mut server = TestServer::new();
+        connect_with(&mut client, &mut server);
+
+        drop(client);
+        let output = contents.to_string();
+        let events: Vec<&str> = output
+            .lines()
+            .filter(|l| l.contains("http3:parameters_set"))
+            .collect();
+
+        // Our own settings, then the server's.
+        assert_eq!(events.len(), 2, "unexpected events: {events:?}");
+        assert!(events[0].contains(r#""initiator":"local""#));
+        assert!(events[1].contains(r#""initiator":"remote""#));
+        assert!(events[1].contains(r#""max_table_capacity":100"#));
+        assert!(!output.contains("waits_for_settings"));
     }
 
     #[test]
