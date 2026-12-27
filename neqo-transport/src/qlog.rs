@@ -790,7 +790,7 @@ impl From<Frame<'_>> for QuicFrame {
 impl From<&State> for ConnectionState {
     fn from(state: &State) -> Self {
         match state {
-            State::Init | State::WaitInitial => Self::Attempted,
+            State::Init | State::SingleFlightSent | State::WaitInitial => Self::Attempted,
             State::WaitVersion | State::Handshaking => Self::HandshakeStarted,
             State::Connected => Self::HandshakeCompleted,
             State::Confirmed => Self::HandshakeConfirmed,

@@ -1002,7 +1002,7 @@ impl Connection {
                     // error. This may happen when client_start fails.
                     self.set_state(State::Closed(error), now);
                 }
-                State::WaitInitial | State::WaitVersion => {
+                State::SingleFlightSent | State::WaitInitial | State::WaitVersion => {
                     // We don't have any state yet, so don't bother with
                     // the closing state, just send one CONNECTION_CLOSE.
                     if let Some(path) = path.or_else(|| self.paths.primary()) {
@@ -1045,7 +1045,9 @@ impl Connection {
     fn process_timer(&mut self, now: Instant) {
         match &self.state {
             // Only the client runs timers while waiting for Initial packets.
-            State::WaitInitial => debug_assert_eq!(self.role, Role::Client),
+            State::SingleFlightSent | State::WaitInitial => {
+                debug_assert_eq!(self.role, Role::Client);
+            }
             // If Closing or Draining, check if it is time to move to Closed.
             State::Closing { error, timeout } | State::Draining { error, timeout }
                 if *timeout <= now =>
@@ -1088,12 +1090,26 @@ impl Connection {
         let res = self.crypto.states_mut().check_key_update(now);
         self.absorb_error(now, res);
 
-        if let Some(path) = self.paths.primary() {
-            let lost = self
-                .loss_recovery
-                .timeout(&path, now, self.crypto.has_handshake_keys());
+        let pto_fired = self.paths.primary().is_some_and(|path| {
+            let (lost, pto_fired) =
+                self.loss_recovery
+                    .timeout(&path, now, self.crypto.has_handshake_keys());
             self.handle_lost_packets(&lost);
             qlog::packets_lost(&mut self.qlog, &lost, now);
+            pto_fired
+        });
+
+        // With a single handshake flight, give up when the first PTO fires
+        // without any response from the server, before any probe is sent.
+        if pto_fired && self.state == State::SingleFlightSent {
+            debug!("[{self}] single handshake flight unanswered at first PTO, closing");
+            self.set_state(
+                State::Closed(CloseReason::Transport(
+                    Error::SingleHandshakeFlightUnanswered,
+                )),
+                now,
+            );
+            return;
         }
 
         // Declare the connection broken if too many consecutive PTOs have gone
@@ -1516,7 +1532,9 @@ impl Connection {
             let conn_params = self
                 .conn_params
                 .clone()
-                .versions(version, self.conn_params.get_versions().all().to_vec());
+                .versions(version, self.conn_params.get_versions().all().to_vec())
+                // The server responded, so it speaks QUIC. No reason to give up early.
+                .single_handshake_flight(false);
             let mut c = Self::new_client(
                 self.crypto.server_name().ok_or(Error::VersionNegotiation)?,
                 self.crypto.protocols(),
@@ -1559,6 +1577,10 @@ impl Connection {
         dcid: Option<&ConnectionId>,
         now: Instant,
     ) -> Res<PreprocessResult> {
+        // Any packet, even an unvalidated one, shows that the server speaks QUIC.
+        if self.state == State::SingleFlightSent {
+            self.set_state(State::WaitInitial, now);
+        }
         if dcid.is_some_and(|d| d != &packet.dcid()) {
             self.stats
                 .borrow_mut()
@@ -1676,7 +1698,7 @@ impl Connection {
                     .pkt_dropped("Received while in Init state");
                 PreprocessResult::Next
             }
-            State::WaitInitial => PreprocessResult::Continue,
+            State::SingleFlightSent | State::WaitInitial => PreprocessResult::Continue,
             State::WaitVersion | State::Handshaking | State::Connected | State::Confirmed => {
                 if self.cid_manager.is_valid(packet.dcid()) {
                     if self.role == Role::Server && packet.packet_type() == packet::Type::Handshake
@@ -2300,6 +2322,7 @@ impl Connection {
         trace!("[{self}] output {now:?}");
         let res = match &self.state {
             State::Init
+            | State::SingleFlightSent
             | State::WaitInitial
             | State::WaitVersion
             | State::Handshaking
@@ -3115,7 +3138,14 @@ impl Connection {
         );
 
         self.handshake(now, self.version, PacketNumberSpace::Initial, None)?;
-        self.set_state(State::WaitInitial, now);
+        self.set_state(
+            if self.conn_params.single_handshake_flight_enabled() {
+                State::SingleFlightSent
+            } else {
+                State::WaitInitial
+            },
+            now,
+        );
         self.zero_rtt_state = if self.crypto.enable_0rtt(self.version)? {
             debug!("[{self}] Enabled 0-RTT");
             ZeroRttState::Sending
@@ -3937,7 +3967,7 @@ impl Connection {
             State::Closing { .. } | State::Draining { .. } | State::Closed { .. } => {
                 return Err(Error::ConnectionState);
             }
-            State::WaitInitial | State::Handshaking
+            State::SingleFlightSent | State::WaitInitial | State::Handshaking
                 if self.role == Role::Client && self.zero_rtt_state != ZeroRttState::Sending =>
             {
                 return Err(Error::ConnectionState);
