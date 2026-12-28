@@ -36,6 +36,12 @@ pub enum ConnectionEvent {
         public_name: String,
     },
     /// A new uni (read) or bidi stream has been opened by the peer.
+    /// A receive-only stream is reported on the first peer frame that names it,
+    /// not when its ID is skipped or the application accesses it. A higher ID
+    /// implies all lower IDs of the same type were opened, not that they are still live.
+    /// If the application already stopped reading a skipped stream, this can be
+    /// its last event: a peer FIN need not be followed by a reset.
+    /// Bidirectional streams are reported immediately, including skipped IDs.
     NewStream {
         stream_id: StreamId,
     },

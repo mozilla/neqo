@@ -18,12 +18,135 @@ use crate::{
     CloseReason, Connection, ConnectionParameters, Error, StreamDataLimit, StreamId, StreamType,
     connection::params::INITIAL_LOCAL_MAX_STREAM_DATA,
     events::ConnectionEvent,
-    frame::FrameType,
+    frame::{Frame, FrameType},
     packet,
+    recovery::StreamRecoveryToken,
     send_stream::{self, OrderGroup},
     streams::SendOrder,
     tparams::{TransportParameter, TransportParameterId::*},
 };
+
+#[test]
+fn peer_stream_gap_notifications() {
+    for ty in [StreamType::UniDi, StreamType::BiDi] {
+        let mut client = default_client();
+        let mut server = default_server();
+        connect_force_idle(&mut client, &mut server);
+        let ids: [_; 8] = std::array::from_fn(|_| server.stream_create(ty).unwrap());
+        let last = ids[7];
+        server.stream_send(last, b"x").unwrap();
+        client.process_input(server.process_output(now()).dgram().unwrap(), now());
+        let mut opened = Vec::new();
+        let mut writable = Vec::new();
+        for event in client.events() {
+            match event {
+                ConnectionEvent::NewStream { stream_id } => opened.push(stream_id),
+                ConnectionEvent::SendStreamWritable { stream_id } => writable.push(stream_id),
+                _ => {}
+            }
+        }
+        if ty == StreamType::BiDi {
+            assert_eq!(opened, ids);
+            assert_eq!(writable, ids);
+            assert_eq!(client.stream_send(ids[0], b"reply").unwrap(), 5);
+        } else {
+            assert_eq!(opened, [last]);
+            assert!(writable.is_empty());
+            assert_eq!(client.stream_recv(ids[0], &mut [0]).unwrap(), (0, false));
+            let stats = client.recv_stream_stats(ids[0]).unwrap();
+            assert_eq!((stats.bytes_received, stats.bytes_read), (0, 0));
+            client.stream_keep_alive(ids[0], false).unwrap();
+            assert!(client.next_event().is_none());
+            assert!(matches!(
+                client.recv_stream_stats(StreamId::new(35)),
+                Err(Error::InvalidStreamId)
+            ));
+            let max_data = 2 * to_u64(INITIAL_LOCAL_MAX_STREAM_DATA);
+            client.set_stream_max_data(ids[0], max_data).unwrap();
+            // Lose the window update while this stream is still only implicitly open.
+            let sent = client.stats().frame_tx.max_stream_data;
+            assert!(client.process_output(now()).dgram().is_some());
+            assert_eq!(client.stats().frame_tx.max_stream_data, sent + 1);
+            client.streams.lost(&StreamRecoveryToken::MaxStreamData {
+                stream_id: ids[0],
+                max_data,
+            });
+            let retry = client.process_output(now()).dgram().unwrap();
+            assert_eq!(client.stats().frame_tx.max_stream_data, sent + 2);
+            server.process_input(retry, now());
+            client.stream_keep_alive(ids[0], true).unwrap();
+            assert!(client.next_event().is_none());
+            server.stream_send(ids[0], b"y").unwrap();
+            client.process_input(server.process_output(now()).dgram().unwrap(), now());
+            assert!(client.events().eq([
+                ConnectionEvent::NewStream { stream_id: ids[0] },
+                ConnectionEvent::RecvStreamReadable { stream_id: ids[0] },
+            ]));
+            let mut byte = [0];
+            assert_eq!(client.stream_recv(ids[0], &mut byte).unwrap(), (1, false));
+            assert_eq!(byte, *b"y");
+        }
+    }
+}
+
+#[test]
+fn remote_uni_retirement_does_not_reopen_streams() {
+    let mut client = new_client(ConnectionParameters::default().max_streams(StreamType::UniDi, 8));
+    let mut stats = crate::stats::FrameStats::default();
+    let stream = |id| Frame::Stream {
+        stream_id: StreamId::new(id),
+        offset: 0,
+        fin: true,
+        fill: false,
+        data: b"x",
+    };
+    let reset = |id| Frame::ResetStream {
+        stream_id: StreamId::new(id),
+        application_error_code: 3,
+        final_size: 1,
+    };
+    assert_eq!(
+        client.streams.input_frame(&stream(35), &mut stats),
+        Err(Error::StreamLimit)
+    );
+    client.streams.input_frame(&reset(31), &mut stats).unwrap();
+    let events: Vec<_> = client.events().collect();
+    assert!(events.contains(&ConnectionEvent::RecvStreamReset {
+        stream_id: StreamId::new(31),
+        app_error: 3,
+    }));
+    client.streams.cleanup_closed_streams();
+    // Fill the gap out of order, splitting it and subsequently consuming both edges.
+    for id in [15, 3, 27, 11, 23, 7, 19] {
+        client.streams.input_frame(&stream(id), &mut stats).unwrap();
+        let mut byte = [0];
+        assert_eq!(
+            client.stream_recv(StreamId::new(id), &mut byte).unwrap(),
+            (1, true)
+        );
+        assert_eq!(byte, *b"x");
+        client.streams.cleanup_closed_streams();
+        let events: Vec<_> = client.events().collect();
+        assert!(events.contains(&ConnectionEvent::NewStream {
+            stream_id: StreamId::new(id)
+        }));
+        for retired in [id, 31] {
+            client
+                .streams
+                .input_frame(&stream(retired), &mut stats)
+                .unwrap();
+            client
+                .streams
+                .input_frame(&reset(retired), &mut stats)
+                .unwrap();
+            assert!(matches!(
+                client.recv_stream_stats(StreamId::new(retired)),
+                Err(Error::InvalidStreamId)
+            ));
+        }
+        assert!(client.next_event().is_none());
+    }
+}
 
 #[test]
 fn stream_create() {
@@ -96,23 +219,30 @@ fn transfer() {
 
     let mut buf = vec![0; 4000];
 
-    let mut stream_ids = server.events().filter_map(|evt| match evt {
-        ConnectionEvent::NewStream { stream_id, .. } => Some(stream_id),
-        _ => None,
-    });
-    let first_stream = stream_ids.next().expect("should have a new stream event");
-    let second_stream = stream_ids
-        .next()
-        .expect("should have a second new stream event");
-    assert!(stream_ids.next().is_none());
-    let (received1, fin1) = server.stream_recv(first_stream, &mut buf).unwrap();
+    let mut opened = Vec::new();
+    let mut readable = Vec::new();
+    for event in server.events() {
+        match event {
+            ConnectionEvent::NewStream { stream_id } => opened.push(stream_id),
+            ConnectionEvent::RecvStreamReadable { stream_id } => {
+                assert!(opened.contains(&stream_id), "readable before NewStream");
+                readable.push(stream_id);
+            }
+            _ => {}
+        }
+    }
+    for mut ids in [opened, readable] {
+        ids.sort_unstable();
+        assert_eq!(ids, [client_stream_id, client_stream_id2]);
+    }
+    let (received1, fin1) = server.stream_recv(client_stream_id, &mut buf).unwrap();
     assert_eq!(received1, 4000);
     assert!(!fin1);
-    let (received2, fin2) = server.stream_recv(first_stream, &mut buf).unwrap();
+    let (received2, fin2) = server.stream_recv(client_stream_id, &mut buf).unwrap();
     assert_eq!(received2, 140);
     assert!(!fin2);
 
-    let (received3, fin3) = server.stream_recv(second_stream, &mut buf).unwrap();
+    let (received3, fin3) = server.stream_recv(client_stream_id2, &mut buf).unwrap();
     assert_eq!(received3, 60);
     assert!(fin3);
 }
@@ -1080,30 +1210,42 @@ fn set_remote_max_streams_then_retire_frees_another_stream() {
     let mut server = new_server(ConnectionParameters::default().max_streams(StreamType::UniDi, 1));
     connect(&mut client, &mut server);
 
-    server.set_remote_max_streams(StreamType::UniDi, 2);
+    server.set_remote_max_streams(StreamType::UniDi, 4);
     let dgram = server.process_output(now()).dgram();
     client.process_input(dgram.unwrap(), now());
 
-    let first = client.stream_create(StreamType::UniDi).unwrap();
-    assert!(client.stream_create(StreamType::UniDi).is_ok());
+    let [first, second, third, fourth]: [_; 4] =
+        std::array::from_fn(|_| client.stream_create(StreamType::UniDi).unwrap());
     assert_eq!(
         client.stream_create(StreamType::UniDi).unwrap_err(),
         Error::StreamLimit
     );
 
-    client.stream_close_send(first).unwrap();
+    // Only the fourth stream crosses the wire. The three skipped IDs still consume credit.
+    assert_eq!(client.stream_send(fourth, b"x").unwrap(), 1);
+    client.stream_close_send(fourth).unwrap();
     let dgram = client.process_output(now()).dgram();
     server.process_input(dgram.unwrap(), now());
-    let mut buf = [0; 16];
-    assert_eq!(server.stream_recv(first, &mut buf).unwrap(), (0, true));
+    let mut buf = [0];
+    assert_eq!(server.stream_recv(fourth, &mut buf).unwrap(), (1, true));
+    assert_eq!(&buf, b"x");
     let dgram = server.process_output(now()).dgram();
     client.process_input(dgram.expect("retiring a stream sends MAX_STREAMS"), now());
 
-    assert!(client.stream_create(StreamType::UniDi).is_ok());
+    assert_eq!(client.stream_create(StreamType::UniDi).unwrap().index(), 4);
     assert_eq!(
         client.stream_create(StreamType::UniDi).unwrap_err(),
         Error::StreamLimit
     );
+
+    // Fill the middle of the gap first. None of these streams need new credit.
+    for id in [second, third, first] {
+        assert_eq!(client.stream_send(id, b"y").unwrap(), 1);
+        let dgram = client.process_output(now()).dgram();
+        server.process_input(dgram.unwrap(), now());
+        assert_eq!(server.stream_recv(id, &mut buf).unwrap(), (1, false));
+        assert_eq!(&buf, b"y");
+    }
 }
 
 #[test]
