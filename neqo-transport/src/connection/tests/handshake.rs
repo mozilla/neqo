@@ -2355,14 +2355,14 @@ fn initial_cids(initial: &[u8]) -> (Vec<u8>, Vec<u8>) {
     (dcid, scid)
 }
 
-/// Build a Retry that the client which sent `initial` will accept.
+/// Build a Retry with a Retry Token of `token` for the client which sent `initial`.
 #[cfg(not(feature = "disable-encryption"))]
-fn retry_for(initial: &[u8]) -> Datagram {
+fn retry_for(initial: &[u8], token: &[u8]) -> Datagram {
     let (dcid, scid) = initial_cids(initial);
     let mut server_scid = dcid.clone();
     server_scid[0] ^= 0xff;
     datagram(
-        packet::Builder::retry(Version::default(), &scid, &server_scid, &[0x01], &dcid)
+        packet::Builder::retry(Version::default(), &scid, &server_scid, token, &dcid)
             .expect("build retry"),
     )
 }
@@ -2393,8 +2393,27 @@ fn retry_scid_matching_initial_dcid() {
     // The same Retry with a distinct Source Connection ID is accepted.
     let mut client = default_client();
     let initial = client_initial(&mut client);
-    drop(client.process(Some(retry_for(&initial)), now()));
+    drop(client.process(Some(retry_for(&initial, &[0x01])), now()));
     assert_eq!(client.stats().dropped_rx, 0);
+}
+
+/// A Retry with a Retry Token longer than `MAX_INITIAL_TOKEN_LEN` closes the connection.
+#[cfg(not(feature = "disable-encryption"))]
+#[test]
+fn retry_token_too_long() {
+    let retry = |len| {
+        let mut client = default_client();
+        let initial = client_initial(&mut client);
+        drop(client.process(Some(retry_for(&initial, &vec![1; len])), now()));
+        client
+    };
+
+    let client = retry(packet::MAX_INITIAL_TOKEN_LEN);
+    assert_eq!(*client.state(), State::WaitInitial);
+    assert_eq!(client.stats().dropped_rx, 0);
+
+    let client = retry(packet::MAX_INITIAL_TOKEN_LEN + 1);
+    assert_error(&client, &CloseReason::Transport(Error::InvalidRetry));
 }
 
 /// RFC 9000, Section 17.2.2: a server MUST set the Token Length field of an Initial
@@ -2528,7 +2547,7 @@ fn crypto_resent_only_for_initial() {
 fn retry_restores_resend_allowance() {
     let mut client = default_client();
     let initial = client_initial(&mut client);
-    let retry = retry_for(&initial);
+    let retry = retry_for(&initial, &[0x01]);
 
     client.crypto.resend_unacked_early();
     assert!(client.crypto.early_resend_used(), "allowance spent");
