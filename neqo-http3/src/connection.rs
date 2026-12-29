@@ -384,7 +384,6 @@ impl Http3Connection {
             control_stream_local: ControlStreamLocal::default(),
             qpack_encoder: Rc::new(RefCell::new(qpack::Encoder::new(
                 conn_params.get_qpack_settings(),
-                true,
             ))),
             qpack_decoder: Rc::new(RefCell::new(qpack::Decoder::new(
                 conn_params.get_qpack_settings(),
@@ -716,7 +715,6 @@ impl Http3Connection {
             self.control_stream_local = ControlStreamLocal::default();
             self.qpack_encoder = Rc::new(RefCell::new(qpack::Encoder::new(
                 self.local_params.get_qpack_settings(),
-                true,
             )));
             self.qpack_decoder = Rc::new(RefCell::new(qpack::Decoder::new(
                 self.local_params.get_qpack_settings(),

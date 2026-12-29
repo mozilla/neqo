@@ -1320,7 +1320,6 @@ mod tests {
                     .max_table_size_encoder(max_table_size)
                     .max_table_size_decoder(max_table_size)
                     .max_blocked_streams(max_blocked_streams),
-                true,
             )));
             Self {
                 settings: HFrame::Settings {
@@ -1342,7 +1341,6 @@ mod tests {
                     .max_table_size_encoder(128)
                     .max_table_size_decoder(128)
                     .max_blocked_streams(0),
-                true,
             )));
             Self {
                 settings: HFrame::Settings {
