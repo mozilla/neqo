@@ -125,6 +125,11 @@ where
         self.used
     }
 
+    /// The current flow control limit.
+    pub const fn limit(&self) -> u64 {
+        self.limit
+    }
+
     /// Mark flow control as blocked.
     /// This only does something if the current limit exceeds the last reported blocking limit.
     pub const fn blocked(&mut self) {
