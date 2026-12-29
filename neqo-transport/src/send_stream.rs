@@ -1998,9 +1998,12 @@ impl SendStreams {
     ) {
         if let Some(grp_queues) = self.per_group.get_mut(&gid) {
             grp_queues.remove_stream(stream_id, sendorder);
-            if grp_queues.is_empty() {
-                self.per_group.shift_remove(&gid);
-                if self.per_group_next >= self.per_group.len() {
+            if grp_queues.is_empty()
+                && let Some((removed_idx, _, _)) = self.per_group.shift_remove_full(&gid)
+            {
+                if removed_idx < self.per_group_next {
+                    self.per_group_next -= 1;
+                } else if self.per_group_next >= self.per_group.len() {
                     self.per_group_next = 0;
                 }
             }
@@ -2189,6 +2192,13 @@ impl SendStreams {
             return false;
         }
         self.has_ended = false;
+        let next_fair_target = self
+            .map
+            .iter()
+            .skip(self.fair_rr_next)
+            .chain(self.map.iter().take(self.fair_rr_next))
+            .find(|(_, s)| !s.is_ended())
+            .map(|(id, _)| *id);
         let mut removed = false;
         for (stream_id, stream) in self.map.extract_if(.., |_, s| s.is_ended()) {
             removed = true;
@@ -2199,17 +2209,21 @@ impl SendStreams {
                 }
             }
         }
-        // Clean up now-empty groups.
+        self.fair_rr_next = next_fair_target
+            .and_then(|id| self.map.get_index_of(&id))
+            .unwrap_or(0);
+        // Clean up now-empty groups, preserving the next scheduled group in round-robin order.
+        let next_group_target = self
+            .per_group
+            .iter()
+            .skip(self.per_group_next)
+            .chain(self.per_group.iter().take(self.per_group_next))
+            .find(|(_, grp)| !grp.is_empty())
+            .map(|(gid, _)| *gid);
         self.per_group.retain(|_, grp| !grp.is_empty());
-        if self.per_group_next >= self.per_group.len() {
-            self.per_group_next = 0;
-        }
-        // `extract_if` shifts `map` indices, so the round-robin cursor may now be past
-        // the end; clamp it rather than resetting to 0, which would give the first fair
-        // stream an extra turn after every removal.
-        if self.fair_rr_next >= self.map.len() {
-            self.fair_rr_next = 0;
-        }
+        self.per_group_next = next_group_target
+            .and_then(|gid| self.per_group.get_index_of(&gid))
+            .unwrap_or(0);
         removed
     }
 
@@ -5054,5 +5068,80 @@ mod tests {
         // Both frames should be in this one packet.
         assert_eq!(stats.reset_stream_at, 1);
         assert_eq!(stats.stream, 1);
+    }
+
+    #[test]
+    fn remove_earlier_group_preserves_per_group_cursor() {
+        let conn_fc = connection_fc(u64::MAX);
+        let conn_events = ConnectionEvents::default();
+        let mut ss = SendStreams::default();
+
+        for (id, gid) in [
+            (StreamId::from(0), SendGroupId::new(1)),
+            (StreamId::from(4), SendGroupId::new(2)),
+            (StreamId::from(8), SendGroupId::new(3)),
+        ] {
+            let mut s = SendStream::new(id, 1 << 20, Rc::clone(&conn_fc), conn_events.clone());
+            s.send(&[0; 8]).unwrap();
+            ss.insert(id, s);
+            ss.set_fairness(id, true).unwrap();
+            ss.set_sendgroup(id, Some(gid)).unwrap();
+        }
+
+        // Point the group cursor at group 3 (index 2).
+        ss.per_group_next = 2;
+
+        // Removing stream 0 from group 1 drops group 1 at index 0 and shifts group 3 to index 1.
+        ss.set_sendgroup(StreamId::from(0), None).unwrap();
+
+        assert_eq!(
+            ss.per_group
+                .get_index(ss.per_group_next)
+                .map(|(gid, _)| *gid),
+            Some(SendGroupId::new(3))
+        );
+    }
+
+    #[test]
+    fn remove_ended_preserves_fair_and_group_cursors() {
+        let conn_fc = connection_fc(u64::MAX);
+        let conn_events = ConnectionEvents::default();
+        let mut ss = SendStreams::default();
+
+        for (i, (id, gid)) in [
+            (StreamId::from(0), SendGroupId::new(1)),
+            (StreamId::from(4), SendGroupId::new(2)),
+            (StreamId::from(8), SendGroupId::new(3)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut s = SendStream::new(id, 1 << 20, Rc::clone(&conn_fc), conn_events.clone());
+            s.send(&[0; 8]).unwrap();
+            if i == 0 {
+                s.reset(0);
+                s.reset_acked();
+                assert!(s.is_ended());
+            }
+            ss.insert(id, s);
+            ss.set_fairness(id, true).unwrap();
+            ss.set_sendgroup(id, Some(gid)).unwrap();
+        }
+
+        ss.has_ended = true;
+        ss.fair_rr_next = 2;
+        ss.per_group_next = 2;
+
+        assert!(ss.remove_ended());
+        assert_eq!(
+            ss.map.get_index(ss.fair_rr_next).map(|(id, _)| *id),
+            Some(StreamId::from(8))
+        );
+        assert_eq!(
+            ss.per_group
+                .get_index(ss.per_group_next)
+                .map(|(gid, _)| *gid),
+            Some(SendGroupId::new(3))
+        );
     }
 }
