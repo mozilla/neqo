@@ -22,7 +22,7 @@ use neqo_common::{Datagram, Decoder, Role, event::Provider as _, hex::Hex, to_u6
 use nss::{
     Agent, AuthenticationStatus, Client, HandshakeMessage, Server,
     constants::{TLS_CHACHA20_POLY1305_SHA256, TLS_VERSION_1_3},
-    ext::{ExtensionHandler, ExtensionWriterResult},
+    ext::{ExtensionHandler, ExtensionHandlerResult, ExtensionWriterResult},
     generate_ech_keys,
 };
 #[cfg(not(feature = "disable-encryption"))]
@@ -2689,22 +2689,27 @@ fn expand_datagram_that_ends_in_short_datagram_frame() {
     assert_eq!(client.stats().frame_tx.padding, 1);
 }
 
-struct OmitExtension;
+/// Handles the peer's transport parameters, but omits writing its own extension.
+struct OmitExtension(Rc<RefCell<dyn ExtensionHandler>>);
 
 impl ExtensionHandler for OmitExtension {
     fn write(&mut self, _: HandshakeMessage, _: bool, _: &mut [u8]) -> ExtensionWriterResult {
         ExtensionWriterResult::Skip
     }
+
+    fn handle(&mut self, msg: HandshakeMessage, d: &[u8]) -> ExtensionHandlerResult {
+        self.0.borrow_mut().handle(msg, d)
+    }
 }
 
 /// Overwrite the QUIC transport parameters extension handler in TLS
-/// with one that does not write an extension.
-/// Must be called before the client writes its `ClientHello`.
-fn omit_transport_parameters(client: &mut Connection) {
-    client
-        .crypto
+/// with one that does not write its own extension.
+/// Must be called before the connection writes its handshake message.
+fn omit_transport_parameters(conn: &mut Connection) {
+    let handler = OmitExtension(Rc::clone(&conn.tps) as _);
+    conn.crypto
         .tls_mut()
-        .extension_handler(0x39, Rc::new(RefCell::new(OmitExtension)))
+        .extension_handler(0x39, Rc::new(RefCell::new(handler)))
         .unwrap();
 }
 
@@ -2735,4 +2740,151 @@ fn client_omits_transport_parameters_0rtt() {
     }
     assert_eq!(server.stats().frame_rx.stream, 0);
     assert_error(&server, &CloseReason::Transport(Error::CryptoAlert(109)));
+}
+
+#[test]
+fn server_omits_transport_parameters() {
+    let mut client = default_client();
+    let mut server = default_server();
+    omit_transport_parameters(&mut server);
+
+    let ch1 = client.process_output(now()).dgram();
+    let ch2 = client.process_output(now()).dgram();
+    server.process_input(ch1.unwrap(), now());
+    let out = server.process(ch2, now());
+    let out = client.process(out.dgram(), now());
+    let out = server.process(out.dgram(), now());
+    let out = client.process(out.dgram(), now());
+
+    // The client must close with missing_extension before asking for certificate verification.
+    assert!(!maybe_authenticate(&mut client));
+    let alert = Error::CryptoAlert(109); // missing_extension
+    assert_error(&client, &CloseReason::Transport(alert.clone()));
+    server.process_input(out.dgram().unwrap(), now());
+    assert_error(&server, &CloseReason::Transport(Error::Peer(alert.code())));
+}
+
+#[test]
+fn server_omits_transport_parameters_resumption() {
+    let mut client = default_client();
+    let mut server = default_server();
+    connect(&mut client, &mut server);
+    let token = exchange_ticket(&mut client, &mut server, now());
+
+    let mut client = default_client();
+    client.enable_resumption(now(), token).unwrap();
+    let mut server = resumed_server(&client);
+    omit_transport_parameters(&mut server);
+    let alert = Error::CryptoAlert(109); // missing_extension
+    connect_fail(
+        &mut client,
+        &mut server,
+        alert.clone(),
+        Error::Peer(alert.code()),
+    );
+}
+
+/// With `single_handshake_flight`, a client whose first flight goes unanswered closes at
+/// the first PTO without sending any probe.
+#[test]
+fn single_handshake_flight_no_response() {
+    let mut client = new_client(ConnectionParameters::default().single_handshake_flight(true));
+    let start = now();
+    let mut now = start;
+
+    assert!(client.process_output(now).dgram().is_some());
+    assert!(client.process_output(now).dgram().is_some());
+    assert_eq!(*client.state(), State::SingleFlightSent);
+
+    loop {
+        match client.process_output(now) {
+            Output::Callback(t) => now += t,
+            Output::None => break,
+            Output::Datagram(_) => panic!("unexpected probe"),
+        }
+    }
+    // The client closes at the first PTO, not at the idle timeout.
+    assert_eq!(now - start, 3 * DEFAULT_INITIAL_RTT);
+    assert!(matches!(
+        client.state(),
+        State::Closed(CloseReason::Transport(
+            Error::SingleHandshakeFlightUnanswered
+        ))
+    ));
+}
+
+/// With `single_handshake_flight`, a server response disables the early close, so the
+/// client retransmits as usual when later packets are lost.
+#[test]
+fn single_handshake_flight_server_responds() {
+    let mut client = new_client(
+        ConnectionParameters::default()
+            .single_handshake_flight(true)
+            .mlkem(false),
+    );
+    let mut server = default_server();
+    let mut now = now();
+
+    let c1 = client.process_output(now).dgram();
+    assert_eq!(*client.state(), State::SingleFlightSent);
+    let s1 = server.process(c1, now).dgram().expect("server Initial");
+    client.process_input(s1, now);
+    assert_eq!(*client.state(), State::Handshaking);
+
+    // Drop whatever the client sends next and let the PTO fire.
+    let sent = loop {
+        match client.process_output(now) {
+            Output::Datagram(_) => {}
+            Output::Callback(t) => {
+                now += t;
+                break client.stats().packets_tx;
+            }
+            Output::None => panic!("expected a PTO timer"),
+        }
+    };
+    assert!(client.process_output(now).dgram().is_some());
+    assert!(client.stats().packets_tx > sent);
+    assert!(!matches!(client.state(), State::Closed(_)));
+}
+
+/// With `single_handshake_flight`, a server Handshake packet that arrives before
+/// the server's Initial, e.g. because that Initial was lost, counts as a response:
+/// the client keeps the connection open and retransmits as usual.
+#[test]
+fn single_handshake_flight_initial_lost() {
+    let mut client = new_client(
+        ConnectionParameters::default()
+            .single_handshake_flight(true)
+            .mlkem(false),
+    );
+    let mut server = default_server();
+    let mut now = now();
+
+    let c1 = client.process_output(now).dgram();
+    assert_eq!(*client.state(), State::SingleFlightSent);
+    let s1 = server.process(c1, now).dgram().expect("server flight");
+    let (_s_initial, s_hs) = split_datagram(&s1);
+    client.process_input(s_hs.expect("server Handshake"), now);
+    assert_eq!(*client.state(), State::WaitInitial);
+
+    // The client resends its Initial right away.
+    assert!(client.process_output(now).dgram().is_some());
+
+    // The PTO sends a probe.
+    loop {
+        match client.process_output(now) {
+            Output::Callback(t) => now += t,
+            Output::Datagram(_) => break,
+            Output::None => panic!("client stopped: {:?}", client.state()),
+        }
+    }
+    assert_eq!(*client.state(), State::WaitInitial);
+}
+
+/// `single_handshake_flight` does not prevent a normal handshake.
+#[test]
+fn single_handshake_flight_connects() {
+    let mut client = new_client(ConnectionParameters::default().single_handshake_flight(true));
+    let mut server = default_server();
+    connect(&mut client, &mut server);
 }
