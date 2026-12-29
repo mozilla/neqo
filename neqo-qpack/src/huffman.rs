@@ -4,66 +4,9 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
-use crate::{
-    Error, Res,
-    huffman_decode_helper::{HUFFMAN_DECODER_ROOT, HuffmanDecoderNode},
-    huffman_table::HUFFMAN_TABLE,
-};
+use std::{mem, num::NonZeroU32};
 
-struct BitReader<'a> {
-    input: &'a [u8],
-    offset: usize,
-    current_bit: u8,
-}
-
-impl<'a> BitReader<'a> {
-    pub const fn new(input: &'a [u8]) -> Self {
-        BitReader {
-            input,
-            offset: 0,
-            current_bit: 8,
-        }
-    }
-
-    pub const fn read_bit(&mut self) -> Res<u8> {
-        if self.input.len() == self.offset {
-            return Err(Error::NeedMoreData);
-        }
-
-        if self.current_bit == 0 {
-            self.offset += 1;
-            if self.offset == self.input.len() {
-                return Err(Error::NeedMoreData);
-            }
-            self.current_bit = 8;
-        }
-        self.current_bit -= 1;
-        Ok((self.input[self.offset] >> self.current_bit) & 0x01)
-    }
-
-    pub const fn verify_ending(&mut self, i: u8) -> Res<()> {
-        if (i + self.current_bit) > 7 {
-            return Err(Error::HuffmanDecompression);
-        }
-
-        if self.input.is_empty() {
-            Ok(())
-        } else if self.offset != self.input.len() {
-            Err(Error::HuffmanDecompression)
-        } else if self.input[self.input.len() - 1] & ((0x1 << (i + self.current_bit)) - 1)
-            == ((0x1 << (i + self.current_bit)) - 1)
-        {
-            self.current_bit = 0;
-            Ok(())
-        } else {
-            Err(Error::HuffmanDecompression)
-        }
-    }
-
-    pub const fn has_more_data(&self) -> bool {
-        !self.input.is_empty() && (self.offset != self.input.len() || (self.current_bit != 0))
-    }
-}
+use crate::{Error, Res, huffman_decode_helper::HUFFMAN_DECODER, huffman_table::HUFFMAN_TABLE};
 
 /// Decodes huffman encoded input.
 ///
@@ -71,44 +14,42 @@ impl<'a> BitReader<'a> {
 ///
 /// This function may return `Error::HuffmanDecompression` if `input` is not a correct
 /// huffman-encoded array of bits.
-///
-/// # Panics
-///
-/// Never, but rust can't know that.
-pub fn decode(input: &[u8]) -> Res<Vec<u8>> {
-    let mut reader = BitReader::new(input);
+pub fn decode(mut input: &[u8]) -> Res<Vec<u8>> {
+    let decoder = &*HUFFMAN_DECODER;
     let mut output = Vec::with_capacity(input.len() * 2); // Huffman typically expands, so start with a reasonable guestimate.
-    while reader.has_more_data() {
-        if let Some(c) = decode_character(&mut reader)? {
-            output.push(u8::try_from(c).map_err(|_| Error::HuffmanDecompression)?);
-        }
-    }
-
-    Ok(output)
-}
-
-fn decode_character(reader: &mut BitReader) -> Res<Option<u16>> {
-    let mut node: &HuffmanDecoderNode = &HUFFMAN_DECODER_ROOT;
-    let mut i = 0;
-    while node.value.is_none() {
-        match reader.read_bit() {
-            Err(_) => {
-                reader.verify_ending(i)?;
-                return Ok(None);
-            }
-            Ok(b) => {
-                i += 1;
-                if let Some(next) = &node.next[usize::from(b)] {
-                    node = next;
-                } else {
-                    reader.verify_ending(i)?;
-                    return Ok(None);
+    // Bits that are not decoded yet, aligned to the most significant bit and followed by zeros.
+    let mut bits: u64 = 0;
+    let mut available: u32 = 0;
+    loop {
+        // Codes are at most 30 bits long.
+        if available < u32::BITS {
+            if let Some((next, rest)) = input.split_first_chunk() {
+                bits |= u64::from(u32::from_be_bytes(*next)) << (u32::BITS - available);
+                available += u32::BITS;
+                input = rest;
+            } else {
+                for b in mem::take(&mut input) {
+                    available += u8::BITS;
+                    bits |= u64::from(*b) << (u64::BITS - available);
                 }
             }
         }
+        let symbol = decoder.lookup((bits >> u32::BITS) as u32);
+        let len = NonZeroU32::from(symbol.len).get();
+        if len > available {
+            break;
+        }
+        output.push(u8::try_from(symbol.value).map_err(|_| Error::HuffmanDecompression)?);
+        bits <<= len;
+        available -= len;
     }
-    debug_assert!(node.value.is_some());
-    Ok(node.value)
+
+    // What remains has to be padding: less than a byte, with all bits set.
+    if available < u8::BITS && bits.leading_ones() == available {
+        Ok(output)
+    } else {
+        Err(Error::HuffmanDecompression)
+    }
 }
 
 /// # Panics
@@ -254,5 +195,31 @@ mod tests {
     #[test]
     fn decoder_error_wrong_ending() {
         assert_eq!(decode(WRONG_END), Err(Error::HuffmanDecompression));
+    }
+
+    #[test]
+    fn every_byte() {
+        // Codes of every length, at every bit offset.
+        for b in 0..=u8::MAX {
+            for n in 0..8 {
+                let mut input = vec![b'0'; n];
+                input.extend([b, b'a', b]);
+                let encoded = encode(&input);
+                assert_eq!(decode(&encoded).as_ref(), Ok(&input));
+            }
+        }
+    }
+
+    #[test]
+    fn decoder_padding() {
+        const LONG_PADDING: &[u8] = &[0x07, 0xff]; // "0", then 11 bits of padding.
+        const EOS: &[u8] = &[0xff; 4];
+
+        assert_eq!(decode(&[]), Ok(vec![]));
+        assert_eq!(decode(&[0x07]), Ok(b"0".to_vec()));
+        assert_eq!(decode(&[0x7f]), Ok(b"9".to_vec()));
+        for input in [&[0x06], &[0xff], LONG_PADDING, EOS] {
+            assert_eq!(decode(input), Err(Error::HuffmanDecompression));
+        }
     }
 }

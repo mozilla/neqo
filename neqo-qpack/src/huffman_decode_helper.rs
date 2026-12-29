@@ -4,56 +4,59 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
-use std::sync::LazyLock;
-
-use neqo_common::expect_usize;
+use std::{array, num::NonZeroU8, sync::LazyLock};
 
 use crate::huffman_table::HUFFMAN_TABLE;
 
-// Since we're encoding the table length as a u16, we need to ensure that it fits.
-const _: () = assert!(HUFFMAN_TABLE.len() <= u16::MAX as usize);
+/// The number of bits that [`Decoder::lookup`] resolves with a single table access. All the
+/// characters that are common in field lines have codes of at most this length.
+const SHORT_BITS: u32 = 8;
 
-pub struct HuffmanDecoderNode {
-    pub next: [Option<Box<Self>>; 2],
-    pub value: Option<u16>,
+#[derive(Debug, Clone, Copy)]
+pub struct Symbol {
+    pub value: u16,
+    /// The length of the code for this symbol, in bits.
+    pub len: NonZeroU8,
 }
 
-pub static HUFFMAN_DECODER_ROOT: LazyLock<HuffmanDecoderNode> =
-    LazyLock::new(|| make_huffman_tree(0, 0));
+pub struct Decoder {
+    /// All codes, aligned to the most significant bit and in ascending order.
+    codes: Vec<(u32, Symbol)>,
+    /// The symbol whose code the index starts with, unless that code is longer than the index.
+    short: [Option<Symbol>; 1 << SHORT_BITS],
+}
 
-fn make_huffman_tree(prefix: u32, len: u8) -> HuffmanDecoderNode {
-    let mut found = false;
-    let mut next = [None, None];
-    for (i, iter) in HUFFMAN_TABLE.iter().enumerate() {
-        if iter.len <= len {
-            continue;
-        }
-        if (iter.val >> (iter.len - len)) != prefix {
-            continue;
-        }
+pub static HUFFMAN_DECODER: LazyLock<Decoder> = LazyLock::new(Decoder::new);
 
-        found = true;
-        if iter.len == len + 1 {
-            // This is a leaf; safe conversion because the value is 0 or 1.
-            let bit = expect_usize(iter.val & 1);
-            next[bit] = Some(Box::new(HuffmanDecoderNode {
-                next: [None, None],
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "We've checked this in a const `assert!` above."
-                )]
-                value: Some(i as u16),
-            }));
-            if next[bit ^ 1].is_some() {
-                return HuffmanDecoderNode { next, value: None };
-            }
-        }
+impl Decoder {
+    fn new() -> Self {
+        let mut codes = (0..)
+            .zip(HUFFMAN_TABLE)
+            .filter_map(|(value, e)| {
+                let len = NonZeroU8::new(e.len)?;
+                Some((
+                    e.val << (u32::BITS - u32::from(e.len)),
+                    Symbol { value, len },
+                ))
+            })
+            .collect::<Vec<_>>();
+        codes.sort_unstable_by_key(|(code, _)| *code);
+        let short = array::from_fn(|i| {
+            let bits = u32::try_from(i).ok()? << (u32::BITS - SHORT_BITS);
+            Some(Self::search(&codes, bits)).filter(|s| u32::from(s.len.get()) <= SHORT_BITS)
+        });
+        Self { codes, short }
     }
 
-    if found {
-        next[0].get_or_insert_with(|| Box::new(make_huffman_tree(prefix << 1, len + 1)));
-        next[1].get_or_insert_with(|| Box::new(make_huffman_tree((prefix << 1) + 1, len + 1)));
+    /// Find the symbol whose code `bits` starts with. No code is a prefix of another and every
+    /// sequence of bits starts with a code, so it is the last code that is not above `bits`.
+    fn search(codes: &[(u32, Symbol)], bits: u32) -> Symbol {
+        codes[codes.partition_point(|(code, _)| *code <= bits) - 1].1
     }
 
-    HuffmanDecoderNode { next, value: None }
+    /// Find the symbol whose code `bits` starts with, from the most significant bit.
+    pub fn lookup(&self, bits: u32) -> Symbol {
+        self.short[(bits >> (u32::BITS - SHORT_BITS)) as usize]
+            .unwrap_or_else(|| Self::search(&self.codes, bits))
+    }
 }
