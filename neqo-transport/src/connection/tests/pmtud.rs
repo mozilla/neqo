@@ -6,6 +6,7 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    num::NonZeroUsize,
     time::Duration,
 };
 
@@ -19,7 +20,8 @@ use crate::{
     cc::CWND_INITIAL_PKTS,
     connection::tests::{
         DEFAULT_RTT, connect, connect_force_idle, cwnd, default_client, default_server,
-        exchange_ticket, fill_stream, new_client, new_client_with_addr, new_server, send_something,
+        exchange_ticket, fill_stream, increase_cwnd, new_client, new_client_with_addr, new_server,
+        send_something,
     },
     tparams::{TransportParameter, TransportParameterId::MaxUdpPayloadSize},
 };
@@ -27,10 +29,10 @@ use crate::{
 /// The minimum `max_udp_payload_size`, which is below the default PLPMTU.
 const PEER_MAX_UDP_PAYLOAD: usize = MIN_INITIAL_PACKET_SIZE;
 
-fn limit_udp_payload(c: &Connection) {
+fn limit_udp_payload(c: &Connection, max_udp_payload: usize) {
     c.set_local_tparam(
         MaxUdpPayloadSize,
-        TransportParameter::Integer(to_u64(PEER_MAX_UDP_PAYLOAD)),
+        TransportParameter::Integer(to_u64(max_udp_payload)),
     )
     .unwrap();
 }
@@ -48,7 +50,7 @@ fn peer_max_udp_payload_limits_first_flight() {
     for fragmented in [false, true] {
         let mut client = default_client();
         let mut server = default_server();
-        limit_udp_payload(&client);
+        limit_udp_payload(&client, PEER_MAX_UDP_PAYLOAD);
         if !fragmented {
             client.set_groups(&[TLS_GRP_EC_X25519]).unwrap();
         }
@@ -66,7 +68,7 @@ fn peer_max_udp_payload_limits_first_flight() {
 fn peer_max_udp_payload_limits_data_in_one_direction() {
     let mut client = default_client();
     let mut server = default_server();
-    limit_udp_payload(&server);
+    limit_udp_payload(&server, PEER_MAX_UDP_PAYLOAD);
     connect_force_idle(&mut client, &mut server);
 
     for c in [&mut client, &mut server] {
@@ -89,7 +91,7 @@ fn peer_max_udp_payload_limits_data_in_one_direction() {
 fn peer_max_udp_payload_limits_resumption() {
     let mut client = default_client();
     let mut server = default_server();
-    limit_udp_payload(&server);
+    limit_udp_payload(&server, PEER_MAX_UDP_PAYLOAD);
     connect(&mut client, &mut server);
     let token = exchange_ticket(&mut client, &mut server, now());
 
@@ -104,7 +106,7 @@ fn peer_max_udp_payload_limits_resumption() {
 fn peer_max_udp_payload_limits_new_path() {
     let mut client = default_client();
     let mut server = default_server();
-    limit_udp_payload(&server);
+    limit_udp_payload(&server, PEER_MAX_UDP_PAYLOAD);
     connect_force_idle(&mut client, &mut server);
 
     client
@@ -131,6 +133,7 @@ fn gso_with_max_mtu() {
     connect(&mut client, &mut server);
 
     let stream_id = client.stream_create(StreamType::UniDi).unwrap();
+    let max_plpmtu = Pmtud::max_plpmtu(DEFAULT_ADDR_V4.ip());
     // Increase MTU to the max.
     loop {
         fill_stream(&mut client, stream_id);
@@ -138,16 +141,44 @@ fn gso_with_max_mtu() {
             .process_multiple_output(now(), 2.try_into().unwrap())
             .dgram()
             .unwrap();
-        if pkts.datagram_size().get() == 65507 {
+        if pkts.datagram_size().get() == max_plpmtu {
             // Success. It reached the maximum IPv4 UDP MTU.
             break;
         }
-        assert!(pkts.datagram_size().get() < 65507);
+        assert!(pkts.datagram_size().get() < max_plpmtu);
 
         server.process_multiple_input(pkts.iter_mut(), now());
         let ack = server.process_output(now()).dgram();
         client.process_input(ack.unwrap(), now());
     }
+}
+
+/// A GSO batch does not exceed the maximum PLPMTU.
+#[test]
+fn gso_batch_within_max_plpmtu() {
+    const MAX_UDP_PAYLOAD: usize = 1236; // 53 datagrams exceed the IPv4 max PLPMTU by one byte.
+    let max_plpmtu = Pmtud::max_plpmtu(DEFAULT_ADDR_V4.ip());
+    let mut client = new_client_with_addr(
+        ConnectionParameters::default().pacing(false),
+        DEFAULT_ADDR_V4,
+    );
+    let mut server = default_server();
+    limit_udp_payload(&server, MAX_UDP_PAYLOAD);
+    connect_force_idle(&mut client, &mut server);
+
+    let stream_id = client.stream_create(StreamType::UniDi).unwrap();
+    let mut now = now();
+    while cwnd(&client) <= max_plpmtu {
+        now = increase_cwnd(&mut client, &mut server, stream_id, now);
+    }
+
+    fill_stream(&mut client, stream_id);
+    let batch = client
+        .process_multiple_output(now, NonZeroUsize::MAX)
+        .dgram()
+        .unwrap();
+    assert_eq!(batch.datagram_size().get(), MAX_UDP_PAYLOAD);
+    assert_eq!(batch.num_datagrams(), max_plpmtu / MAX_UDP_PAYLOAD);
 }
 
 /// Use an IPv6 address since the default test connection uses IPv6.
