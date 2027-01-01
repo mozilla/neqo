@@ -31,8 +31,8 @@ runs:
           # renovate: depName=https://github.com/google/quiche datasource=git-refs branch=main
           echo "GOOGLE_QUICHE_REF=08aba5982b657b06da6f89c291366b68eddf2d90"
           # renovate: depName=cloudflare/quiche datasource=github-tags
-          echo "CLOUDFLARE_QUICHE_VERSION=0.30.1"
-          echo "CLOUDFLARE_QUICHE_REF=7ccccc7b7f4bd4ec6bc70219fdbe491024f5cb0b"
+          echo "CLOUDFLARE_QUICHE_VERSION=0.30.2"
+          echo "CLOUDFLARE_QUICHE_REF=39247d722b59b470723cc4dad51ed2bad9f63d46"
           # renovate: depName=aws/s2n-quic datasource=github-tags
           echo "S2N_QUIC_VERSION=v1.92.0"
           echo "S2N_QUIC_REF=d7b71409c3bba3e577f76c0dbc4a579ebf16f131"
