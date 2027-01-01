@@ -17,7 +17,7 @@ env:
   DELIM: "vs."
   TIMEOUT: 20
   # renovate: depName=https://github.com/quic-interop/quic-interop-runner datasource=git-refs branch=master
-  RUNNER_REF: 6eefc1cd8ee7bf00a31ea902ffbfd420a6b83c2a
+  RUNNER_REF: 1458e18e271c55dae8acc972ee54714296b60c8f
   # renovate: depName=https://github.com/lxin/quic datasource=git-refs branch=main
   LINUXQUIC_REF: d61983affdab43e5e3ac8e0aa925352465a92aea
 
