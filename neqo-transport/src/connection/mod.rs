@@ -1577,10 +1577,6 @@ impl Connection {
         dcid: Option<&ConnectionId>,
         now: Instant,
     ) -> Res<PreprocessResult> {
-        // Any packet, even an unvalidated one, shows that the server speaks QUIC.
-        if self.state == State::SingleFlightSent {
-            self.set_state(State::WaitInitial, now);
-        }
         if dcid.is_some_and(|d| d != &packet.dcid()) {
             self.stats
                 .borrow_mut()
@@ -1595,6 +1591,11 @@ impl Connection {
                 .borrow_mut()
                 .pkt_dropped("Packet from unknown server address");
             return Ok(PreprocessResult::Next);
+        }
+
+        // Any packet from the known peer matching our DCID shows that the server speaks QUIC.
+        if self.state == State::SingleFlightSent {
+            self.set_state(State::WaitInitial, now);
         }
 
         match (packet.packet_type(), &self.state, &self.role) {
