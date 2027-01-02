@@ -576,7 +576,10 @@ impl Http3Client {
             Some(ConnectType::Classic),
             priority,
         )?;
-        self.request(&request, now)
+        let stream_id = self.request(&request, now)?;
+        // Tunnels carry unrelated traffic, so don't let one starve the others.
+        self.conn.stream_fairness(stream_id, true)?;
+        Ok(stream_id)
     }
 
     fn request(&mut self, request: &RequestDescription, now: Instant) -> Res<StreamId> {

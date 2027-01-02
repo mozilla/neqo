@@ -125,3 +125,40 @@ fn classic_connect_invalid_header_value() {
     let res = client.connect(now(), AUTHORITY, &[], Priority::default());
     assert_eq!(res.unwrap(), 0);
 }
+
+/// A tunnel with a large upload doesn't starve tunnels created after it.
+#[test]
+fn classic_connect_fairness() {
+    let mut client = default_http3_client();
+    let mut server = default_http3_server();
+    let out = test_fixture::connect_peers(&mut client, &mut server);
+    assert_eq!(server.process(out, now()).dgram(), None);
+    drop(server.events());
+
+    let bulk = client
+        .connect(now(), AUTHORITY, &[], Priority::default())
+        .unwrap();
+    let interactive = client
+        .connect(now(), AUTHORITY, &[], Priority::default())
+        .unwrap();
+    exchange_packets(&mut client, &mut server, false, None);
+    drop(server.events());
+
+    // More than fits into the congestion window.
+    let sent = client.send_data(bulk, &vec![0; 512 * 1024], now()).unwrap();
+    assert!(sent > 100 * 1024);
+    client.send_data(interactive, b"ping", now()).unwrap();
+
+    while let Some(dgram) = client.process_output(now()).dgram() {
+        drop(server.process(Some(dgram), now()));
+    }
+    let streams: Vec<_> = server
+        .events()
+        .filter_map(|e| match e {
+            Http3ServerEvent::Data { stream, .. } => Some(stream.stream_id()),
+            _ => None,
+        })
+        .collect();
+    assert!(streams.contains(&bulk), "{streams:?}");
+    assert!(streams.contains(&interactive), "{streams:?}");
+}
